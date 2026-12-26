@@ -1,0 +1,13 @@
+/target/
+/dist/
+.DS_Store
+*.dmg
+*.dmg.sha256
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.mobileprovision
+.idea/
+.vscode/

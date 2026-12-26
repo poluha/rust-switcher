@@ -1,0 +1,242 @@
+#import "Switcher.h"
+
+static NSString *const SwitchAfter = @"SwitchAfterCorrection";
+
+// Look only at the type of ordinary key events. Any key, click, scroll, or
+// additional modifier cancels the tap. Caps Lock may remain on.
+static bool tapped(NSEvent *event) {
+    if (event.type == NSEventTypeFlagsChanged) {
+        uint16_t key = event.keyCode;
+        NSEventModifierFlags others = NSEventModifierFlagShift | NSEventModifierFlagControl |
+            NSEventModifierFlagCommand | NSEventModifierFlagFunction;
+        if ((key == kVK_Option || key == kVK_RightOption) && !(event.modifierFlags & others)) {
+            return rust_event(event.modifierFlags & NSEventModifierFlagOption ? RSDown : RSUp,
+                              key, event.timestamp);
+        }
+    }
+    return rust_event(RSCancel, 0, event.timestamp);
+}
+
+static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
+    NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown |
+    NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskScrollWheel;
+
+@interface AppDelegate : NSObject <NSApplicationDelegate>
+@property(strong) NSStatusItem *status;
+@property(strong) NSMenuItem *pauseItem, *switchItem, *accessItem;
+@property(strong) NSWindow *window;
+@property(strong) NSTextView *sample;
+@property(strong) NSTextField *hint;
+@property(strong) NSButton *action;
+@property(strong) id localMonitor, globalMonitor;
+@property(strong) NSMenuItem *lastAction;
+@property BOOL paused, busy;
+- (void)correct:(BOOL)local;
+@end
+
+@implementation AppDelegate
+
+- (NSMenuItem *)item:(NSString *)name action:(SEL)action {
+    NSMenuItem *item = [self.status.menu addItemWithTitle:name action:action keyEquivalent:@""];
+    item.target = self;
+    return item;
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    (void)note;
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{SwitchAfter: @YES}];
+    self.status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    self.status.menu = [NSMenu new];
+    self.lastAction = [self item:@"Rust Switcher" action:nil];
+    [self item:@"Проверить работу…" action:@selector(showWindow:)];
+    self.accessItem = [self item:@"Разрешить доступ…" action:@selector(access:)];
+    [self.status.menu addItem:NSMenuItem.separatorItem];
+    self.switchItem = [self item:@"Менять раскладку после исправления" action:@selector(toggleSwitch:)];
+    self.pauseItem = [self item:@"Приостановить" action:@selector(togglePause:)];
+    [self.status.menu addItem:NSMenuItem.separatorItem];
+    [self item:@"Завершить Rust Switcher" action:@selector(quit:)].keyEquivalent = @"q";
+    self.localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:Watch handler:^NSEvent *(NSEvent *event) {
+        if (tapped(event)) [self correct:YES];
+        return event;
+    }];
+    [self refresh];
+    [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        if (!self.paused && (self.globalMonitor != nil) != AXIsProcessTrusted()) [self refresh];
+    }];
+    if (!self.globalMonitor) [self showWindow:nil];
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+    (void)app; (void)visible;
+    [self showWindow:nil];
+    return YES;
+}
+
+- (void)quit:(id)sender { [NSApp terminate:sender]; }
+
+- (void)togglePause:(id)sender {
+    (void)sender;
+    self.paused = !self.paused;
+    [self refresh];
+}
+
+- (void)toggleSwitch:(id)sender {
+    (void)sender;
+    NSUserDefaults *settings = NSUserDefaults.standardUserDefaults;
+    [settings setBool:![settings boolForKey:SwitchAfter] forKey:SwitchAfter];
+    [self refresh];
+}
+
+- (void)refresh {
+    rust_event(RSCancel, 0, 0);
+    BOOL trusted = AXIsProcessTrusted();
+    if (trusted && !self.paused) {
+        if (!self.globalMonitor) {
+            self.globalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:Watch handler:^(NSEvent *event) {
+                if (tapped(event)) [self correct:NO];
+            }];
+        }
+    } else if (self.globalMonitor) {
+        [NSEvent removeMonitor:self.globalMonitor];
+        self.globalMonitor = nil;
+    }
+    self.status.button.title = self.paused ? @"Я↔A Ⅱ" : self.globalMonitor ? @"Я↔A" : @"Я↔A !";
+    self.status.button.toolTip = self.paused ? @"Rust Switcher приостановлен" :
+        trusted ? @"Rust Switcher · Нажмите ⌥ для исправления" : @"Rust Switcher · Нужен доступ";
+    self.switchItem.state = [NSUserDefaults.standardUserDefaults boolForKey:SwitchAfter];
+    self.pauseItem.title = self.paused ? @"Возобновить" : @"Приостановить";
+    self.accessItem.hidden = trusted && self.globalMonitor;
+    self.hint.stringValue = self.paused ? @"Исправление приостановлено." :
+        self.globalMonitor ? @"Готово. Можете закрыть окно. Меню Я↔A останется в строке меню." :
+        trusted ? @"Не удалось подключить клавишу ⌥. Перезапустите Rust Switcher." :
+        @"Для работы в других приложениях включите Rust Switcher в разделе «Универсальный доступ».";
+    self.action.title = self.paused ? @"Возобновить" : trusted ? @"Готово" : @"Открыть настройки…";
+    self.action.action = self.paused ? @selector(togglePause:) : trusted ? @selector(close:) : @selector(access:);
+}
+
+- (void)correct:(BOOL)local {
+    if (self.paused || self.busy) return;
+    if (local && (!self.window.isKeyWindow || self.window.firstResponder != self.sample)) return;
+    self.busy = YES;
+    @try {
+        RSField *field = local ? [RSField preview:self.sample] : [RSField focused];
+        int result = field ? rust_correct((__bridge void *)field,
+            !local && [NSUserDefaults.standardUserDefaults boolForKey:SwitchAfter]) : -1;
+        NSString *state = result == 1 ? @"Текст исправлен" : result == 2 ? @"Исправлено, раскладка не переключена" :
+            result == 0 ? @"Нет слова для замены" : field.issue ?: (field ? @"Редактор отклонил замену" : @"Нет доступа к полю");
+        self.lastAction.title = [@"⌥  " stringByAppendingString:state];
+        self.status.button.toolTip = self.lastAction.title;
+        if (self.window.isVisible && self.globalMonitor) self.hint.stringValue = self.lastAction.title;
+    } @finally {
+        self.busy = NO;
+    }
+}
+
+- (void)access:(id)sender {
+    (void)sender;
+    NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
+    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:
+        @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
+}
+
+- (void)close:(id)sender { (void)sender; [self.window close]; }
+
+- (void)showWindow:(id)sender {
+    (void)sender;
+    if (!self.window) [self makeWindow];
+    [self refresh];
+    [self.window center];
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [self.window makeFirstResponder:self.sample];
+    self.sample.selectedRange = NSMakeRange(self.sample.string.length, 0);
+}
+
+- (void)makeWindow {
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 460, 284)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+        backing:NSBackingStoreBuffered defer:NO];
+    self.window.title = @"Rust Switcher";
+    self.window.releasedWhenClosed = NO;
+    NSView *body = self.window.contentView;
+    NSTextField *title = [NSTextField labelWithString:@"Исправление по клавише ⌥ Option"];
+    title.font = [NSFont boldSystemFontOfSize:20];
+    title.frame = NSMakeRect(24, 232, 414, 28);
+    [body addSubview:title];
+    NSTextField *intro = [NSTextField wrappingLabelWithString:
+        @"Коротко нажмите ⌥, чтобы получить «Привет».\nЕсли выделить текст, изменится только выделение."];
+    intro.frame = NSMakeRect(24, 181, 414, 42);
+    [body addSubview:intro];
+
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(24, 126, 412, 52)];
+    scroll.borderType = NSBezelBorder;
+    scroll.hasVerticalScroller = YES;
+    self.sample = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, scroll.contentSize.width, scroll.contentSize.height)];
+    self.sample.verticallyResizable = YES;
+    self.sample.autoresizingMask = NSViewWidthSizable;
+    self.sample.textContainer.widthTracksTextView = YES;
+    self.sample.textContainerInset = NSMakeSize(8, 10);
+    self.sample.richText = NO;
+    self.sample.allowsUndo = YES;
+    self.sample.automaticSpellingCorrectionEnabled = NO;
+    self.sample.automaticQuoteSubstitutionEnabled = NO;
+    self.sample.font = [NSFont systemFontOfSize:19];
+    self.sample.string = @"Ghbdtn";
+    scroll.documentView = self.sample;
+    [body addSubview:scroll];
+    self.hint = [NSTextField wrappingLabelWithString:@""];
+    self.hint.textColor = NSColor.secondaryLabelColor;
+    self.hint.frame = NSMakeRect(24, 62, 412, 49);
+    [body addSubview:self.hint];
+    self.action = [NSButton buttonWithTitle:@"" target:self action:nil];
+    self.action.bezelStyle = NSBezelStyleRounded;
+    self.action.frame = NSMakeRect(245, 17, 197, 34);
+    [body addSubview:self.action];
+}
+@end
+
+void rs_run(void) {
+    @autoreleasepool {
+        NSApplication *app = NSApplication.sharedApplication;
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        __attribute__((objc_precise_lifetime)) AppDelegate *delegate = [AppDelegate new];
+        app.delegate = delegate;
+        [app run];
+    }
+}
+
+bool rs_test(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        AppDelegate *delegate = [AppDelegate new];
+        [delegate makeWindow];
+        NSTextView *view = delegate.sample;
+        [delegate.window makeFirstResponder:view];
+        RSField *field = [RSField preview:view];
+        for (NSNumber *key in @[@(kVK_Option), @(kVK_RightOption)]) {
+            for (int i = 0; i < 2; i++) {
+                NSEvent *event = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
+                    modifierFlags:i ? 0 : NSEventModifierFlagOption timestamp:1 + i * .1
+                    windowNumber:0 context:nil characters:@"" charactersIgnoringModifiers:@""
+                    isARepeat:NO keyCode:key.unsignedShortValue];
+                if (tapped(event) != (i == 1)) return false;
+            }
+        }
+        view.string = @"☀️ Ghbdtn  ";
+        NSRange initial = NSMakeRange(view.string.length, 0);
+        view.selectedRange = initial;
+        if (rust_correct((__bridge void *)field, false) != 1 ||
+            ![view.string isEqualToString:@"☀️ Привет  "] || !NSEqualRanges(initial, view.selectedRange)) return false;
+        if (!view.undoManager.canUndo) return false;
+        [view.undoManager undo];
+        if (![view.string isEqualToString:@"☀️ Ghbdtn  "]) return false;
+        view.string = @"тест Руддщ цщкдв ещё";
+        initial = NSMakeRange(5, 11);
+        view.selectedRange = initial;
+        if (rust_correct((__bridge void *)field, false) != 1 ||
+            ![view.string isEqualToString:@"тест Hello world ещё"] || !NSEqualRanges(initial, view.selectedRange)) return false;
+        return true;
+    }
+}
