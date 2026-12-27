@@ -4,7 +4,10 @@
 static NSString *const SwitchAfter = @"SwitchAfterCorrection";
 static NSString *const LoginTitle = @"Запускать при входе в систему";
 
-// Look only at the type of ordinary key events. Any key, click, scroll, or
+static NSString *const TerminalMode = @"TerminalMode";
+static NSString *const TerminalTitle = @"Исправлять текст в терминалах";
+
+// Tap detection only needs event types. Any key, click, scroll, or
 // additional modifier cancels the tap. Caps Lock may remain on.
 static bool tapped(NSEvent *event) {
     if (event.type == NSEventTypeFlagsChanged) {
@@ -27,7 +30,9 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
 @property(strong) NSStatusItem *status;
 @property(strong) NSMenuItem *pauseItem, *switchItem, *accessItem;
 @property(strong) NSMenuItem *loginItem;
-@property(strong) NSButton *loginCheck;
+@property(strong) NSButton *loginCheck, *terminalCheck;
+@property(strong) NSMenuItem *terminalItem;
+@property(strong) RSTerminal *terminal;
 @property(strong) NSWindow *window;
 @property(strong) NSTextView *sample;
 @property(strong) NSTextField *hint;
@@ -58,16 +63,26 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
     [self.status.menu addItem:NSMenuItem.separatorItem];
     self.switchItem = [self item:@"Менять раскладку после исправления" action:@selector(toggleSwitch:)];
     self.loginItem = [self item:LoginTitle action:@selector(toggleLogin:)];
+    self.terminalItem = [self item:TerminalTitle action:@selector(toggleTerminal:)];
+    self.terminalItem.toolTip = @"Terminal, iTerm2 и Warp. Последнее слово или выделенная фраза Warp хранится в памяти 12 секунд после исправления. Повторное ⌥ продлевает срок. Терминал может не сообщить о скрытом вводе пароля.";
     self.pauseItem = [self item:@"Приостановить" action:@selector(togglePause:)];
     [self.status.menu addItem:NSMenuItem.separatorItem];
     [self item:@"Завершить Rust Switcher" action:@selector(quit:)].keyEquivalent = @"q";
     self.localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:Watch handler:^NSEvent *(NSEvent *event) {
+        [self.terminal reset];
         if (tapped(event)) [self correct:YES];
         return event;
     }];
+    NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+    for (NSNotificationName name in @[NSWorkspaceDidDeactivateApplicationNotification,
+            NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceWillSleepNotification,
+            NSWorkspaceSessionDidResignActiveNotification]) {
+        [workspace addObserver:self selector:@selector(leaveContext:) name:name object:nil];
+    }
     [self refresh];
     [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) {
         (void)timer;
+        [self.terminal expire];
         if (!self.paused && (self.globalMonitor != nil) != AXIsProcessTrusted()) [self refresh];
     }];
     if (!self.globalMonitor) [self showWindow:nil];
@@ -84,6 +99,19 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
 - (void)togglePause:(id)sender {
     (void)sender;
     self.paused = !self.paused;
+    [self refresh];
+}
+
+- (void)leaveContext:(NSNotification *)note {
+    (void)note;
+    [self.terminal reset];
+    rust_event(RSCancel, 0, 0);
+}
+
+- (void)toggleTerminal:(id)sender {
+    (void)sender;
+    NSUserDefaults *settings = NSUserDefaults.standardUserDefaults;
+    [settings setBool:![settings boolForKey:TerminalMode] forKey:TerminalMode];
     [self refresh];
 }
 
@@ -145,10 +173,16 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
 
 - (void)refresh {
     rust_event(RSCancel, 0, 0);
+    [self.terminal reset];
     BOOL trusted = AXIsProcessTrusted();
+    BOOL enabled = [NSUserDefaults.standardUserDefaults boolForKey:TerminalMode];
+    self.terminalCheck.state = self.terminalItem.state = enabled;
+    self.terminal = enabled && trusted && !self.paused ? [RSTerminal new] : nil;
     if (trusted && !self.paused) {
         if (!self.globalMonitor) {
             self.globalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:Watch handler:^(NSEvent *event) {
+                if (self.terminal && !self.busy)
+                    [self.terminal observe:event inApp:NSWorkspace.sharedWorkspace.frontmostApplication];
                 if (tapped(event)) [self correct:NO];
             }];
         }
@@ -175,11 +209,27 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
     if (local && (!self.window.isKeyWindow || self.window.firstResponder != self.sample)) return;
     self.busy = YES;
     @try {
-        RSField *field = local ? [RSField preview:self.sample] : [RSField focused];
-        int result = field ? rust_correct((__bridge void *)field,
-            !local && [NSUserDefaults.standardUserDefaults boolForKey:SwitchAfter]) : -1;
-        NSString *state = result == 1 ? @"Текст исправлен" : result == 2 ? @"Исправлено, раскладка не переключена" :
-            result == 0 ? @"Нет слова для замены" : field.issue ?: (field ? @"Редактор отклонил замену" : @"Нет доступа к полю");
+        NSRunningApplication *front = local ? nil : NSWorkspace.sharedWorkspace.frontmostApplication;
+        BOOL change = !local && [NSUserDefaults.standardUserDefaults boolForKey:SwitchAfter];
+        NSString *state;
+        if (self.terminal && [RSTerminal supports:front.bundleIdentifier]) {
+            int result = [self.terminal correct:front switchLayout:change];
+            state = result == -2 ? @"Warp не подтвердил редактируемое выделение" :
+                result == -3 ? @"Выделите одну строку без управляющих символов" :
+                result == -4 ? @"Не удалось проверить меню Edit в Warp" :
+                result == -5 ? @"Не удалось проверить меню Blocks в Warp" :
+                result == -6 ? @"Warp не передал выделение" :
+                result == -7 ? @"Повтор отменён, фраза в Warp изменилась" :
+                result == 3 ? @"Замена выделения отправлена в Warp" :
+                result == 1 ? @"Замена отправлена в терминал" :
+                result == 2 ? @"Замена отправлена, раскладка не переключена" :
+                result == 0 ? @"Сначала наберите слово в терминале" : @"Замена в терминале отменена";
+        } else {
+            RSField *field = local ? [RSField preview:self.sample] : [RSField focused];
+            int result = field ? rust_correct((__bridge void *)field, change) : -1;
+            state = result == 1 ? @"Текст исправлен" : result == 2 ? @"Исправлено, раскладка не переключена" :
+                result == 0 ? @"Нет слова для замены" : field.issue ?: (field ? @"Редактор отклонил замену" : @"Нет доступа к полю");
+        }
         self.lastAction.title = [@"⌥  " stringByAppendingString:state];
         self.status.button.toolTip = self.lastAction.title;
         if (self.window.isVisible && self.globalMonitor) self.hint.stringValue = self.lastAction.title;
@@ -211,7 +261,7 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
 }
 
 - (void)makeWindow {
-    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 460, 322)
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 460, 356)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
         backing:NSBackingStoreBuffered defer:NO];
     self.window.title = @"Rust Switcher";
@@ -219,14 +269,14 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
     NSView *body = self.window.contentView;
     NSTextField *title = [NSTextField labelWithString:@"Исправление по клавише ⌥ Option"];
     title.font = [NSFont boldSystemFontOfSize:20];
-    title.frame = NSMakeRect(24, 270, 414, 28);
+    title.frame = NSMakeRect(24, 304, 414, 28);
     [body addSubview:title];
     NSTextField *intro = [NSTextField wrappingLabelWithString:
         @"Коротко нажмите ⌥, чтобы получить «Привет».\nЕсли выделить текст, изменится только выделение."];
-    intro.frame = NSMakeRect(24, 219, 414, 42);
+    intro.frame = NSMakeRect(24, 253, 414, 42);
     [body addSubview:intro];
 
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(24, 164, 412, 52)];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(24, 198, 412, 52)];
     scroll.borderType = NSBezelBorder;
     scroll.hasVerticalScroller = YES;
     self.sample = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, scroll.contentSize.width, scroll.contentSize.height)];
@@ -244,8 +294,12 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
     [body addSubview:scroll];
     self.loginCheck = [NSButton checkboxWithTitle:LoginTitle target:self action:@selector(toggleLogin:)];
     self.loginCheck.allowsMixedState = YES;
-    self.loginCheck.frame = NSMakeRect(23, 124, 414, 26);
+    self.loginCheck.frame = NSMakeRect(23, 158, 414, 26);
     [body addSubview:self.loginCheck];
+    self.terminalCheck = [NSButton checkboxWithTitle:TerminalTitle target:self action:@selector(toggleTerminal:)];
+    self.terminalCheck.frame = NSMakeRect(23, 124, 414, 26);
+    self.terminalCheck.toolTip = self.terminalItem.toolTip;
+    [body addSubview:self.terminalCheck];
     self.hint = [NSTextField wrappingLabelWithString:@""];
     self.hint.textColor = NSColor.secondaryLabelColor;
     self.hint.frame = NSMakeRect(24, 62, 412, 49);

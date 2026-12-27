@@ -8,7 +8,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut archive = Command::new("ar");
     archive.arg("crs").arg(out.join("libswitcher.a"));
-    for file in ["App", "Field", "Pasteboard"] {
+    for file in ["App", "Field", "Pasteboard", "Terminal", "Warp"] {
         let obj = out.join(format!("{file}.o"));
         let status = Command::new("clang")
             .args([

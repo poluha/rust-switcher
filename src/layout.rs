@@ -101,10 +101,42 @@ pub fn last_word(prefix: &str) -> Option<&str> {
     (!word.is_empty()).then_some(&end[stem.len() - word.len()..])
 }
 
+/// Terminal input is limited to reversible letter keys. In particular, never
+/// replay a control character, whitespace, or an arbitrary keyboard shortcut.
+pub fn terminal_key(c: char) -> Option<char> {
+    let source = Layout::from_letter(c).unwrap_or(Layout::English);
+    let target = source.translate(c);
+    (Layout::from_letter(c).is_some() || Layout::from_letter(target).is_some()).then_some(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{EN, Layout::*, RU, convert, last_word};
     use std::collections::HashSet;
+
+    #[test]
+    fn terminal_only_replays_letter_keys() {
+        use super::terminal_key;
+        for key in EN.chars().chain(RU.chars()) {
+            if let Some(mapped) = terminal_key(key) {
+                assert_eq!(terminal_key(mapped), Some(key));
+            }
+        }
+        for key in "\r\n\t\x1b\x7f 123!/?$🙂".chars() {
+            assert_eq!(terminal_key(key), None);
+        }
+        assert_eq!(
+            "Ghbdtn"
+                .chars()
+                .filter_map(terminal_key)
+                .collect::<String>(),
+            "Привет"
+        );
+        assert_eq!(
+            "руддщ".chars().filter_map(terminal_key).collect::<String>(),
+            "hello"
+        );
+    }
 
     #[test]
     fn all_keys_round_trip() {

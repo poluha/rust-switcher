@@ -20,3 +20,21 @@ bool rs_is_russian(void);
 bool rs_switch_layout(bool russian);
 bool rs_test(void);
 void rs_run(void);
+
+extern uint16_t rust_terminal_key(uint16_t input);
+
+@interface RSTerminal : NSObject
++ (BOOL)supports:(NSString *)identifier;
+- (void)reset;
+- (void)expire;
+- (void)observe:(NSEvent *)event inApp:(NSRunningApplication *)front;
+- (int)correct:(NSRunningApplication *)front switchLayout:(BOOL)change;
+@end
+
+extern int32_t rust_warp_selection(unichar *data, NSUInteger length, bool russian);
+@interface RSWarpSelection : NSObject
+- (int)correctIn:(pid_t)pid context:(NSArray *)context switchLayout:(BOOL)change;
+@end
+static const int64_t ReplayTag = 0x52535445524d;
+NSArray *rs_terminal_focus(pid_t pid, BOOL checkSelection);
+bool rs_terminal_active(pid_t pid);

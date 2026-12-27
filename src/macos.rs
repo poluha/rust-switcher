@@ -1,5 +1,5 @@
 //! Synchronous AppKit callbacks. The native side owns the focused element and
-//! guarantees its lifetime until rust_correct returns. No text is retained.
+//! guarantees its lifetime until rust_correct returns. Regular fields are read only on demand.
 use rust_switcher::{
     editor::{self, Editor, Outcome, Range},
     layout::Layout,
@@ -94,5 +94,74 @@ unsafe extern "C" fn rust_correct(field: *mut c_void, switch_layout: bool) -> i3
         }
         Outcome::Unchanged => 0,
         Outcome::Unavailable => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_terminal_key(input: u16) -> u16 {
+    char::from_u32(u32::from(input))
+        .and_then(rust_switcher::layout::terminal_key)
+        .map_or(0, |key| key as u16)
+}
+
+/// Replace a single selected command in place. Warp's UI supplies UTF-16.
+/// Reject line separators and control characters before posting any paste.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_warp_selection(data: *mut u16, len: usize, russian: bool) -> i32 {
+    if data.is_null() || !(1..=4096).contains(&len) {
+        return -1;
+    }
+    let units = unsafe { std::slice::from_raw_parts_mut(data, len) };
+    let Ok(input) = String::from_utf16(units) else {
+        return -1;
+    };
+    if input
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return -1;
+    }
+    let active = if russian {
+        Layout::Russian
+    } else {
+        Layout::English
+    };
+    let Some(change) = rust_switcher::layout::convert(&input, active) else {
+        return 0;
+    };
+    if change.text.encode_utf16().count() != len {
+        return -1;
+    }
+    for (out, c) in units.iter_mut().zip(change.text.encode_utf16()) {
+        *out = c;
+    }
+    if change.target == Layout::Russian {
+        2
+    } else {
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn warp_selection_only_converts_single_lines() {
+        for (text, expected, target) in [
+            ("Ghbdtn vbh", "Привет мир", 2),
+            ("руддщ цщкдв", "hello world", 1),
+            ("123", "123", 0),
+            ("ghbdtn\r", "ghbdtn\r", -1),
+            ("a\nb", "a\nb", -1),
+            ("a\u{2028}b", "a\u{2028}b", -1),
+            ("\x1b[A", "\x1b[A", -1),
+        ] {
+            let mut units: Vec<_> = text.encode_utf16().collect();
+            assert_eq!(
+                unsafe { rust_warp_selection(units.as_mut_ptr(), units.len(), false) },
+                target
+            );
+            assert_eq!(String::from_utf16(&units).unwrap(), expected);
+        }
     }
 }

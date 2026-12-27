@@ -35,6 +35,20 @@
     return _board.changeCount == _expected;
 }
 
+// Warp's Copy declares one plain-text item. Do not adopt a newer clipboard
+// write or use the previous contents if Copy didn't produce anything.
+- (NSString *)takeWarpCopy {
+    if (_written || _board.changeCount != _expected + 1) return nil;
+    NSArray<NSPasteboardItem *> *items = _board.pasteboardItems;
+    if (items.count != 1 || ![items.firstObject.types containsObject:NSPasteboardTypeString] ||
+        [items.firstObject.types containsObject:@"org.nspasteboard.ConcealedType"]) return nil;
+    NSString *text = [items.firstObject stringForType:NSPasteboardTypeString];
+    if (!text || _board.changeCount != _expected + 1) return nil;
+    ++_expected;
+    _written = YES;
+    return text;
+}
+
 - (BOOL)put:(NSString *)text {
     NSPasteboardItem *item = [NSPasteboardItem new];
     if (![item setString:text forType:NSPasteboardTypeString] ||
