@@ -9,9 +9,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/poluha/rust-switcher/releases/download/v1.0.1/Rust-Switcher-1.0.1-arm64.dmg"><strong>Скачать DMG для Apple Silicon</strong></a>
+  <a href="https://github.com/poluha/rust-switcher/releases/download/v1.0.2/Rust-Switcher-1.0.2-arm64.dmg"><strong>Скачать DMG для Apple Silicon</strong></a>
   · <a href="https://github.com/poluha/rust-switcher/releases/latest">Последний релиз</a>
-  · <a href="https://github.com/poluha/rust-switcher/releases/download/v1.0.1/Rust-Switcher-1.0.1-arm64.dmg.sha256">SHA-256</a>
+  · <a href="https://github.com/poluha/rust-switcher/releases/download/v1.0.2/Rust-Switcher-1.0.2-arm64.dmg.sha256">SHA-256</a>
 </p>
 
 Напечатали `Ghbdtn` вместо `Привет`? Коротко нажмите левую или правую **⌥ Option**. Утилита исправит слово перед курсором и переключит язык для продолжения набора. Если выделить текст, изменится только выделение.
@@ -26,7 +26,7 @@
 
 Готовый DMG рассчитан на **macOS 13 и новее, Apple Silicon (arm64)**. В системе должны быть добавлены раскладки Apple «Русская» и U.S. или ABC.
 
-1. [Скачайте DMG](https://github.com/poluha/rust-switcher/releases/download/v1.0.1/Rust-Switcher-1.0.1-arm64.dmg), откройте его и перетащите Rust Switcher в **Applications**. Извлеките образ.
+1. [Скачайте DMG](https://github.com/poluha/rust-switcher/releases/download/v1.0.2/Rust-Switcher-1.0.2-arm64.dmg), откройте его и перетащите Rust Switcher в **Applications**. Извлеките образ.
 2. Запустите Rust Switcher из папки «Программы». В демонстрационном поле с примером `Ghbdtn` можно попробовать ⌥ ещё до выдачи разрешения.
 3. Нажмите **Открыть настройки…** и включите Rust Switcher в разделе **Системные настройки → Конфиденциальность и безопасность → Универсальный доступ**. Это позволяет распознать ⌥ и заменить текст в активном поле другой программы.
 4. Когда рядом с **Я↔A** исчезнет восклицательный знак, закройте окно. Приложение остаётся в строке меню, значка в Dock нет.
