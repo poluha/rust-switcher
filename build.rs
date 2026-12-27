@@ -41,7 +41,12 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=switcher");
     println!("cargo:rustc-link-lib=objc");
-    for framework in ["AppKit", "Carbon", "ApplicationServices"] {
+    for framework in [
+        "AppKit",
+        "Carbon",
+        "ApplicationServices",
+        "ServiceManagement",
+    ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 }

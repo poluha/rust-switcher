@@ -1,6 +1,8 @@
 #import "Switcher.h"
+#import <ServiceManagement/ServiceManagement.h>
 
 static NSString *const SwitchAfter = @"SwitchAfterCorrection";
+static NSString *const LoginTitle = @"Запускать при входе в систему";
 
 // Look only at the type of ordinary key events. Any key, click, scroll, or
 // additional modifier cancels the tap. Caps Lock may remain on.
@@ -21,9 +23,11 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
     NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown |
     NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskScrollWheel;
 
-@interface AppDelegate : NSObject <NSApplicationDelegate>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property(strong) NSStatusItem *status;
 @property(strong) NSMenuItem *pauseItem, *switchItem, *accessItem;
+@property(strong) NSMenuItem *loginItem;
+@property(strong) NSButton *loginCheck;
 @property(strong) NSWindow *window;
 @property(strong) NSTextView *sample;
 @property(strong) NSTextField *hint;
@@ -47,11 +51,13 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
     [NSUserDefaults.standardUserDefaults registerDefaults:@{SwitchAfter: @YES}];
     self.status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     self.status.menu = [NSMenu new];
+    self.status.menu.delegate = self;
     self.lastAction = [self item:@"Rust Switcher" action:nil];
     [self item:@"Проверить работу…" action:@selector(showWindow:)];
     self.accessItem = [self item:@"Разрешить доступ…" action:@selector(access:)];
     [self.status.menu addItem:NSMenuItem.separatorItem];
     self.switchItem = [self item:@"Менять раскладку после исправления" action:@selector(toggleSwitch:)];
+    self.loginItem = [self item:LoginTitle action:@selector(toggleLogin:)];
     self.pauseItem = [self item:@"Приостановить" action:@selector(togglePause:)];
     [self.status.menu addItem:NSMenuItem.separatorItem];
     [self item:@"Завершить Rust Switcher" action:@selector(quit:)].keyEquivalent = @"q";
@@ -86,6 +92,55 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
     NSUserDefaults *settings = NSUserDefaults.standardUserDefaults;
     [settings setBool:![settings boolForKey:SwitchAfter] forKey:SwitchAfter];
     [self refresh];
+}
+
+// macOS owns this setting. Never re-register at startup or override a change
+// made in System Settings.
+- (void)displayLoginStatus:(SMAppServiceStatus)status {
+    BOOL pending = status == SMAppServiceStatusRequiresApproval;
+    NSControlStateValue state = status == SMAppServiceStatusEnabled ? NSControlStateValueOn :
+        pending ? NSControlStateValueMixed : NSControlStateValueOff;
+    NSString *title = pending ? @"Разрешить автозапуск в настройках…" : LoginTitle;
+    self.loginItem.title = title;
+    self.loginItem.state = state;
+    self.loginCheck.title = title;
+    self.loginCheck.state = state;
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    (void)menu;
+    [self displayLoginStatus:SMAppService.mainAppService.status];
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    if (self.window.isVisible) [self displayLoginStatus:SMAppService.mainAppService.status];
+}
+
+- (void)toggleLogin:(id)sender {
+    (void)sender;
+    SMAppService *service = SMAppService.mainAppService;
+    SMAppServiceStatus before = service.status;
+    NSError *error = nil;
+    BOOL enabled = before == SMAppServiceStatusEnabled;
+    if (before != SMAppServiceStatusRequiresApproval) {
+        if (enabled) [service unregisterAndReturnError:&error];
+        else [service registerAndReturnError:&error];
+    }
+    SMAppServiceStatus after = service.status;
+    [self displayLoginStatus:after];
+    if (after == SMAppServiceStatusRequiresApproval) {
+        [SMAppService openSystemSettingsLoginItems];
+    } else if (error || after == SMAppServiceStatusNotFound) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Не удалось изменить автозапуск";
+        alert.informativeText = error.localizedDescription ?:
+            @"Перенесите Rust Switcher в папку «Программы» и запустите его оттуда.";
+        [alert addButtonWithTitle:@"Открыть настройки…"];
+        [alert addButtonWithTitle:@"Закрыть"];
+        [NSApp activateIgnoringOtherApps:YES];
+        if ([alert runModal] == NSAlertFirstButtonReturn) [SMAppService openSystemSettingsLoginItems];
+    }
 }
 
 - (void)refresh {
@@ -146,6 +201,7 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
 - (void)showWindow:(id)sender {
     (void)sender;
     if (!self.window) [self makeWindow];
+    [self displayLoginStatus:SMAppService.mainAppService.status];
     [self refresh];
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
@@ -155,7 +211,7 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
 }
 
 - (void)makeWindow {
-    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 460, 284)
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 460, 322)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
         backing:NSBackingStoreBuffered defer:NO];
     self.window.title = @"Rust Switcher";
@@ -163,14 +219,14 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
     NSView *body = self.window.contentView;
     NSTextField *title = [NSTextField labelWithString:@"Исправление по клавише ⌥ Option"];
     title.font = [NSFont boldSystemFontOfSize:20];
-    title.frame = NSMakeRect(24, 232, 414, 28);
+    title.frame = NSMakeRect(24, 270, 414, 28);
     [body addSubview:title];
     NSTextField *intro = [NSTextField wrappingLabelWithString:
         @"Коротко нажмите ⌥, чтобы получить «Привет».\nЕсли выделить текст, изменится только выделение."];
-    intro.frame = NSMakeRect(24, 181, 414, 42);
+    intro.frame = NSMakeRect(24, 219, 414, 42);
     [body addSubview:intro];
 
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(24, 126, 412, 52)];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(24, 164, 412, 52)];
     scroll.borderType = NSBezelBorder;
     scroll.hasVerticalScroller = YES;
     self.sample = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, scroll.contentSize.width, scroll.contentSize.height)];
@@ -186,6 +242,10 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
     self.sample.string = @"Ghbdtn";
     scroll.documentView = self.sample;
     [body addSubview:scroll];
+    self.loginCheck = [NSButton checkboxWithTitle:LoginTitle target:self action:@selector(toggleLogin:)];
+    self.loginCheck.allowsMixedState = YES;
+    self.loginCheck.frame = NSMakeRect(23, 124, 414, 26);
+    [body addSubview:self.loginCheck];
     self.hint = [NSTextField wrappingLabelWithString:@""];
     self.hint.textColor = NSColor.secondaryLabelColor;
     self.hint.frame = NSMakeRect(24, 62, 412, 49);
@@ -212,6 +272,16 @@ bool rs_test(void) {
         [NSApplication sharedApplication];
         AppDelegate *delegate = [AppDelegate new];
         [delegate makeWindow];
+        // Check the menu and window without touching the user's login items.
+        delegate.loginItem = [[NSMenuItem alloc] initWithTitle:LoginTitle action:NULL keyEquivalent:@""];
+        for (NSNumber *status in @[@(SMAppServiceStatusEnabled), @(SMAppServiceStatusRequiresApproval),
+                                    @(SMAppServiceStatusNotRegistered), @(SMAppServiceStatusNotFound)]) {
+            [delegate displayLoginStatus:status.integerValue];
+            NSControlStateValue expected = status.integerValue == SMAppServiceStatusEnabled ? 1 :
+                status.integerValue == SMAppServiceStatusRequiresApproval ? -1 : 0;
+            if (delegate.loginCheck.state != expected || delegate.loginItem.state != expected ||
+                ![delegate.loginItem.title isEqual:delegate.loginCheck.title]) return false;
+        }
         NSTextView *view = delegate.sample;
         [delegate.window makeFirstResponder:view];
         RSField *field = [RSField preview:view];
