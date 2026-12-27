@@ -6,8 +6,8 @@
     <key>CFBundleName</key> <string>Rust Switcher</string>
     <key>CFBundleDisplayName</key> <string>Rust Switcher</string>
     <key>CFBundleIdentifier</key> <string>local.rust-switcher.app</string>
-    <key>CFBundleVersion</key> <string>2</string>
-    <key>CFBundleShortVersionString</key> <string>1.0.1</string>
+    <key>CFBundleVersion</key> <string>3</string>
+    <key>CFBundleShortVersionString</key> <string>1.0.2</string>
     <key>CFBundleDevelopmentRegion</key> <string>ru</string>
     <key>CFBundleIconFile</key> <string>Switcher</string>
     <key>CFBundlePackageType</key> <string>APPL</string>

@@ -16,6 +16,26 @@ static bool validRange(NSRange range) {
     return range.location < LONG_MAX && range.length <= LONG_MAX - range.location;
 }
 
+// A contenteditable area can expose selection but no writable AXValue.
+// Inspect its accessibility ancestors, independent of the host application.
+static bool insideWebArea(AXUIElementRef element) {
+    id node = (__bridge id)element;
+    for (int depth = 0; node && depth < 32; ++depth) {
+        if (CFGetTypeID((__bridge CFTypeRef)node) != AXUIElementGetTypeID()) break;
+        AXUIElementRef current = (__bridge AXUIElementRef)node;
+        id role = attribute(current, kAXRoleAttribute);
+        if ([role isEqual:@"AXWebArea"]) return true;
+        if (!role || [role isEqual:@"AXWindow"] || [role isEqual:@"AXApplication"]) break;
+        node = attribute(current, kAXParentAttribute);
+    }
+    return false;
+}
+
+static bool hasTextRange(id focused) {
+    return focused && CFGetTypeID((__bridge CFTypeRef)focused) == AXUIElementGetTypeID() &&
+           attribute((__bridge AXUIElementRef)focused, kAXSelectedTextRangeAttribute) != nil;
+}
+
 static id axRange(NSRange range) {
     CFRange value = CFRangeMake((CFIndex)range.location, (CFIndex)range.length);
     return CFBridgingRelease(AXValueCreate(kAXValueCFRangeType, &value));
@@ -28,7 +48,6 @@ static id axRange(NSRange range) {
     NSTextView *_preview;
     bool _canSetText;
     bool _canSelect;
-    bool _webEditor;
     NSRange _verified;
     NSString *_original;
 }
@@ -46,37 +65,39 @@ static id axRange(NSRange range) {
     if (pid <= 0 || pid == getpid()) return nil;
     RSField *field = [self new];
     field->_pid = pid;
-    field->_webEditor = [front.bundleIdentifier isEqualToString:@"com.openai.codex"] ||
-                        [front.bundleIdentifier isEqualToString:@"com.anysphere.sand"];
     field->_app = AXUIElementCreateApplication(pid);
     if (!field->_app) return nil;
     AXUIElementSetMessagingTimeout(field->_app, 0.18);
     id focused = attribute(field->_app, kAXFocusedUIElementAttribute);
-    if (field->_webEditor && (!focused || (
-        CFGetTypeID((__bridge CFTypeRef)focused) == AXUIElementGetTypeID() &&
-        !attribute((__bridge AXUIElementRef)focused, kAXSelectedTextRangeAttribute)))) {
+    if (!hasTextRange(focused) && AXUIElementSetAttributeValue(
+        field->_app, CFSTR("AXManualAccessibility"), kCFBooleanTrue) == kAXErrorSuccess) {
         // Electron may defer creating the accessibility tree until requested.
-        AXUIElementSetAttributeValue(field->_app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-        usleep(30000);
-        focused = attribute(field->_app, kAXFocusedUIElementAttribute);
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            usleep(20000);
+            if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid ||
+                IsSecureEventInputEnabled()) return nil;
+            focused = attribute(field->_app, kAXFocusedUIElementAttribute);
+            if (hasTextRange(focused)) break;
+        }
     }
-    if (!focused || CFGetTypeID((__bridge CFTypeRef)focused) != AXUIElementGetTypeID()) return nil;
+    if (!hasTextRange(focused)) return nil;
     AXUIElementRef element = (AXUIElementRef)CFBridgingRetain(focused);
     field->_element = element;
     AXUIElementSetMessagingTimeout(element, 0.18);
     if ([attribute(element, kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole]
         || [attribute(element, CFSTR("AXProtectedContent")) isEqual:@YES]
-        || [attribute(element, kAXEnabledAttribute) isEqual:@NO]) return nil;
+        || [attribute(element, kAXEnabledAttribute) isEqual:@NO]
+        || [attribute(element, CFSTR("AXReadOnly")) isEqual:@YES]) return nil;
+    id editable = attribute(element, CFSTR("AXEditable"));
+    if ([editable isEqual:@NO]) return nil;
     id ranges = attribute(element, kAXSelectedTextRangesAttribute);
     if ([ranges isKindOfClass:NSArray.class] && [ranges count] > 1) return nil;
     field->_canSetText = writable(element, kAXSelectedTextAttribute);
     field->_canSelect = writable(element, kAXSelectedTextRangeAttribute);
-    if (!field->_canSetText) {
+    if (!field->_canSetText && ![editable isEqual:@YES]) {
         id role = attribute(element, kAXRoleAttribute);
         bool textControl = role && [@[@"AXTextField", @"AXTextArea", @"AXComboBox"] containsObject:role];
-        if (field->_webEditor && field->_canSelect && (textControl ||
-            [attribute(element, CFSTR("AXEditable")) isEqual:@YES])) return field;
-        if (!textControl || !field->_canSelect || !writable(element, kAXValueAttribute)) return nil;
+        if (!textControl || (!writable(element, kAXValueAttribute) && !insideWebArea(element))) return nil;
     }
     return field;
 }
@@ -129,9 +150,9 @@ static id axRange(NSRange range) {
 
 - (NSString *)readForEdit:(NSRange)range {
     NSString *text = [self read:range];
-    if (_webEditor && text) {
+    if (!_preview && text) {
         _verified = range;
-        _original = text;
+        _original = [text copy];
     }
     return text;
 }
@@ -145,26 +166,30 @@ static id axRange(NSRange range) {
     if (!_canSelect) return false;
     AXError status = AXUIElementSetAttributeValue(_element, kAXSelectedTextRangeAttribute,
                                                  (__bridge CFTypeRef)axRange(range));
-    if (!_webEditor) return status == kAXErrorSuccess;
+    if (status != kAXErrorSuccess) return false;
     // Chromium applies the selection in its renderer, then publishes the
     // updated AX range asynchronously. An immediate read sees the old caret.
     for (int attempt = 0; attempt < 18; ++attempt) {
         NSRange actual;
-        if ([self selection:&actual] && NSEqualRanges(actual, range)) return true;
+        if (![self selection:&actual]) break;
+        if (NSEqualRanges(actual, range)) return true;
         usleep(8000);
     }
     self.issue = @"Редактор не подтвердил выделение";
     return false;
 }
 
-// Rich web editors need their own paste/input handling to update the draft.
-// Pasting into an already verified range does not require Cmd+C or Return.
+- (bool)stillSelected {
+    NSRange selected;
+    return _original && _verified.length > 0 && [self selection:&selected] &&
+           NSEqualRanges(selected, _verified) && [[self read:selected] isEqualToString:_original];
+}
+
+// A paste is allowed only while the same field still selects the original text.
 - (bool)paste:(NSString *)text {
     RSPasteboard *clip = [RSPasteboard backup:NSPasteboard.generalPasteboard];
-    NSRange selected;
     self.issue = @"Выделение изменилось";
-    if (!_original || ![self selection:&selected] || !NSEqualRanges(selected, _verified)
-        || ![[self read:selected] isEqualToString:_original]) return false;
+    if (![self stillSelected]) return false;
     if (!clip) {
         self.issue = @"Буфер обмена недоступен";
         return [self typeUnicode:text];
@@ -174,7 +199,7 @@ static id axRange(NSRange range) {
     CGEventRef up = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, false);
     bool success = false;
     @try {
-        if (down && up && [clip put:text] && [self isCurrent] && clip.unchanged) {
+        if (down && up && [clip put:text] && [self stillSelected] && clip.unchanged) {
             CGEventSetFlags(down, kCGEventFlagMaskCommand);
             CGEventSetFlags(up, kCGEventFlagMaskCommand);
             CGEventPostToPid(_pid, down);
@@ -184,7 +209,7 @@ static id axRange(NSRange range) {
             for (int attempt = 0; attempt < 30; ++attempt) {
                 usleep(10000);
                 if (![self isCurrent]) break;
-                if ([[self read:selected] isEqualToString:text]) {
+                if ([[self read:_verified] isEqualToString:text]) {
                     success = true;
                     break;
                 }
@@ -203,8 +228,7 @@ static id axRange(NSRange range) {
 - (bool)typeUnicode:(NSString *)text {
     if (text.length > 256 || [text rangeOfCharacterFromSet:
         NSCharacterSet.controlCharacterSet].location != NSNotFound) return false;
-    NSRange range;
-    if (![self selection:&range] || range.length != text.length) return false;
+    if (![self stillSelected] || _verified.length != text.length) return false;
     CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
     CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
     if (down && up) {
@@ -228,7 +252,7 @@ static id axRange(NSRange range) {
     for (int attempt = 0; attempt < 5; attempt++) {
         usleep(10000);
         if (![self isCurrent]) break;
-        if ([[self read:range] isEqualToString:text]) return true;
+        if ([[self read:_verified] isEqualToString:text]) return true;
     }
     return false;
 }
@@ -239,10 +263,29 @@ static id axRange(NSRange range) {
         _preview.accessibilitySelectedText = text;
         return true;
     }
-    if (_webEditor) return [self paste:text];
-    if (!_canSetText) return [self typeUnicode:text];
-    return AXUIElementSetAttributeValue(_element, kAXSelectedTextAttribute,
-                                        (__bridge CFStringRef)text) == kAXErrorSuccess;
+    self.issue = @"Выделение изменилось";
+    if (text.length != _verified.length || ![self stillSelected]) return false;
+    if (_canSetText) {
+        AXError status = AXUIElementSetAttributeValue(_element, kAXSelectedTextAttribute,
+                                                     (__bridge CFStringRef)text);
+        // Some editors report success before applying an edit, or ignore it.
+        // Confirm the actual text before switching layouts or trying paste.
+        int attempts = (status == kAXErrorSuccess || status == kAXErrorCannotComplete) ? 16 : 1;
+        for (int i = 0; i < attempts; ++i) {
+            if (i) usleep(10000);
+            if (![self isCurrent]) return false;
+            NSString *actual = [self read:_verified];
+            if ([actual isEqualToString:text]) return true;
+            if (![actual isEqualToString:_original]) return false;
+        }
+        // A timed-out request may still be in flight. Never submit it twice.
+        if (status == kAXErrorCannotComplete) {
+            self.issue = @"Редактор не подтвердил замену";
+            return false;
+        }
+    }
+    if (![self stillSelected]) return false;
+    return [self paste:text];
 }
 @end
 
