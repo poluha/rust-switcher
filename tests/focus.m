@@ -10,6 +10,33 @@ static pid_t searchPID, frontPID;
 static NSUInteger writes;
 static NSRange range;
 static NSString *query;
+static id document, renderer;
+static pid_t hostPID, rendererPID;
+static NSUInteger enhancedRequests, manualRequests, inputEvents, waits;
+static BOOL interruptRequest;
+
+@interface FakeApplication : NSObject
+@property(copy) NSString *bundleIdentifier;
++ (instancetype)runningApplicationWithProcessIdentifier:(pid_t)pid;
+@end
+@implementation FakeApplication
++ (instancetype)runningApplicationWithProcessIdentifier:(pid_t)pid {
+    static FakeApplication *codex;
+    if (pid == hostPID) {
+        if (!codex) {
+            codex = [self new];
+            codex.bundleIdentifier = @"com.openai.codex";
+        }
+        return codex;
+    }
+    if (pid == rendererPID) {
+        FakeApplication *helper = [self new];
+        helper.bundleIdentifier = @"com.openai.codex.helper.renderer";
+        return helper;
+    }
+    return nil;
+}
+@end
 
 @interface FakeWorkspace : NSObject
 + (instancetype)sharedWorkspace;
@@ -26,12 +53,17 @@ static AXError readAttribute(AXUIElementRef node, CFStringRef name, CFTypeRef *v
     id element = (__bridge id)node;
     if (CFEqual(name, kAXFocusedApplicationAttribute)) return kAXErrorNoValue;
     if (CFEqual(name, kAXFocusedUIElementAttribute)) {
+        if (element != systemNode && waits && --waits == 0) appFocus = renderer;
         id current = element == systemNode ? systemFocus : appFocus;
         if (!current) return kAXErrorNoValue;
         *value = CFBridgingRetain(current);
         return kAXErrorSuccess;
     }
-    assert(element == search);
+    if (element == document && CFEqual(name, kAXRoleAttribute)) {
+        *value = CFRetain(CFSTR("AXWebArea"));
+        return kAXErrorSuccess;
+    }
+    assert(element == search || element == document || element == renderer);
     if (CFEqual(name, kAXSelectedTextRangeAttribute)) {
         CFRange selected = CFRangeMake(range.location, range.length);
         *value = AXValueCreate(kAXValueCFRangeType, &selected);
@@ -48,7 +80,18 @@ static AXError readAttribute(AXUIElementRef node, CFStringRef name, CFTypeRef *v
 }
 
 static AXError writeAttribute(AXUIElementRef node, CFStringRef name, CFTypeRef value) {
-    assert((__bridge id)node == search && !protectedInput && !secure);
+    if (CFEqual(name, CFSTR("AXManualAccessibility"))) {
+        ++manualRequests;
+        return kAXErrorAttributeUnsupported;
+    }
+    if (CFEqual(name, CFSTR("AXEnhancedUserInterface"))) {
+        ++enhancedRequests;
+        assert(!secure && !protectedInput);
+        appFocus = renderer;
+        if (interruptRequest) ++inputEvents;
+        return kAXErrorSuccess;
+    }
+    assert(((__bridge id)node == search || (__bridge id)node == renderer) && !protectedInput && !secure);
     if (CFEqual(name, kAXSelectedTextRangeAttribute)) {
         CFRange selected;
         assert(AXValueGetValue(value, kAXValueCFRangeType, &selected));
@@ -63,6 +106,8 @@ static AXError writeAttribute(AXUIElementRef node, CFStringRef name, CFTypeRef v
 }
 
 #define NSWorkspace FakeWorkspace
+#define NSRunningApplication FakeApplication
+#define CGEventSourceCounterForEventType(state, type) inputEvents
 #define AXUIElementCreateSystemWide() ((AXUIElementRef)CFBridgingRetain(systemNode))
 #define AXUIElementCopyAttributeValue readAttribute
 #define AXUIElementSetAttributeValue writeAttribute
@@ -89,7 +134,8 @@ int main(void) {
         id focused = rs_system_focus();
         pid_t target = rs_input_pid(nil, focused, frontPID);
         assert(target == searchPID);
-        RSField *field = [RSField focusedIn:target systemElement:focused];
+        NSString *issue = nil;
+        RSField *field = [RSField focusedIn:target systemElement:focused issue:&issue];
         NSRange word = NSMakeRange(4, 6);
         assert([field isCurrent] && [field select:word]);
         assert([[field readForEdit:word] isEqual:@"Ghbdtn"]);
@@ -103,18 +149,49 @@ int main(void) {
         assert(![field isCurrent] && rs_input_pid(nil, nil, frontPID) == frontPID);
         systemFocus = search;
         protectedInput = YES;
-        assert(![RSField focusedIn:target systemElement:search]);
+        assert(![RSField focusedIn:target systemElement:search issue:&issue]);
         protectedInput = NO;
         secure = YES;
-        assert(![field isCurrent] && ![RSField focusedIn:target systemElement:search]);
+        assert(![field isCurrent] && ![RSField focusedIn:target systemElement:search issue:&issue]);
         secure = NO;
         systemFocus = nil;
         appFocus = search;
         panelFocused = YES;
-        field = [RSField focusedIn:target systemElement:nil];
+        field = [RSField focusedIn:target systemElement:nil issue:&issue];
         assert([field isCurrent]);
         panelFocused = NO;
         assert(![field isCurrent]);
-        puts("System focus and floating search panel tests passed");
+        // The document has a selection, but only the renderer owns the editor.
+        hostPID = frontPID = getpid() + 10;
+        rendererPID = hostPID + 1;
+        document = CFBridgingRelease(AXUIElementCreateApplication(hostPID));
+        renderer = CFBridgingRelease(AXUIElementCreateApplication(rendererPID));
+        systemFocus = appFocus = document;
+        target = rs_input_pid(nil, systemFocus, frontPID);
+        assert(target == hostPID);
+        interruptRequest = YES;
+        assert(![RSField focusedIn:target systemElement:systemFocus issue:&issue]);
+        assert([issue isEqual:@"Ввод или фокус изменился"]);
+        assert(enhancedRequests == 1 && manualRequests == 1);
+        interruptRequest = NO;
+        appFocus = document;
+        waits = 3;
+        field = [RSField focusedIn:target systemElement:systemFocus issue:&issue];
+        assert(!waits && field && !issue && [field isCurrent]);
+        assert([field select:word] && [[field readForEdit:word] isEqual:@"Привет"]);
+        assert([field replace:@"Ghbdtn"] && [query isEqual:@"one Ghbdtn"]);
+        assert(rs_input_pid(nil, renderer, hostPID) == hostPID);
+        systemFocus = search;
+        assert(![field isCurrent]);
+        systemFocus = renderer;
+        appFocus = document;
+        field = [RSField focusedIn:target systemElement:systemFocus issue:&issue];
+        assert(field && [field isCurrent]);
+        systemFocus = search;
+        assert(![field isCurrent]);
+        protectedInput = YES;
+        assert(![RSField focusedIn:hostPID systemElement:renderer issue:&issue]);
+        assert(enhancedRequests == 1 && manualRequests == 2);
+        puts("System focus, floating search panel and embedded editor tests passed");
     }
 }

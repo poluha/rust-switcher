@@ -229,10 +229,12 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
                 result == 2 ? @"Замена отправлена, раскладка не переключена" :
                 result == 0 ? @"Сначала наберите слово в терминале" : @"Замена в терминале отменена";
         } else {
-            RSField *field = local ? [RSField preview:self.sample] : [RSField focusedIn:pid systemElement:focus];
+            NSString *issue = nil;
+            RSField *field = local ? [RSField preview:self.sample] :
+                [RSField focusedIn:pid systemElement:focus issue:&issue];
             int result = field ? rust_correct((__bridge void *)field, change) : -1;
             state = result == 1 ? @"Текст исправлен" : result == 2 ? @"Исправлено, раскладка не переключена" :
-                result == 0 ? @"Нет слова для замены" : field.issue ?: (field ? @"Редактор отклонил замену" : @"Нет доступа к полю");
+                result == 0 ? @"Нет слова для замены" : field.issue ?: (field ? @"Редактор отклонил замену" : issue);
             if (!local && [[NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier
                     isEqual:@"com.apple.Spotlight"]) state = [@"Spotlight · " stringByAppendingString:state];
         }

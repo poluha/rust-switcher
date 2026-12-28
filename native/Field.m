@@ -26,6 +26,17 @@ pid_t rs_focus_pid(id element) {
     return 0;
 }
 
+static BOOL isCodex(pid_t pid) {
+    return [[NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier
+        isEqual:@"com.openai.codex"];
+}
+
+static BOOL isRenderer(pid_t owner, pid_t host) {
+    if (owner <= 0 || owner == host || !isCodex(host)) return NO;
+    return [[NSRunningApplication runningApplicationWithProcessIdentifier:owner].bundleIdentifier
+        hasPrefix:@"com.openai.codex.helper."];
+}
+
 pid_t rs_input_pid(NSEvent *event, id element, pid_t front) {
     pid_t owner = rs_focus_pid(element);
     if (event.CGEvent) {
@@ -36,7 +47,9 @@ pid_t rs_input_pid(NSEvent *event, id element, pid_t front) {
             [[NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target].bundleIdentifier
                 isEqual:@"com.apple.Spotlight"]) return (pid_t)target;
     }
-    return owner ?: front;
+    // A renderer can own the AX node while keyboard shortcuts (including
+    // Paste) must be sent to the host. A separate panel keeps its own PID.
+    return isRenderer(owner, front) ? front : (owner ?: front);
 }
 
 static bool writable(AXUIElementRef element, CFStringRef name) {
@@ -68,6 +81,42 @@ static bool hasTextRange(id focused) {
            attribute((__bridge AXUIElementRef)focused, kAXSelectedTextRangeAttribute) != nil;
 }
 
+static BOOL protectedField(id focused) {
+    if (!rs_focus_pid(focused)) return NO;
+    AXUIElementRef node = (__bridge AXUIElementRef)focused;
+    return [attribute(node, kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole] ||
+           [attribute(node, CFSTR("AXProtectedContent")) isEqual:@YES];
+}
+
+static BOOL usableRange(id focused) {
+    if (!hasTextRange(focused)) return NO;
+    // The web document itself can expose a selection before its editor loads.
+    return ![attribute((__bridge AXUIElementRef)focused, kAXRoleAttribute) isEqual:@"AXWebArea"];
+}
+
+static uint64_t inputCount(void) {
+    return (uint64_t)CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, kCGEventKeyDown)
+        + CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, kCGEventLeftMouseDown)
+        + CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, kCGEventRightMouseDown);
+}
+
+static BOOL requestEditor(AXUIElementRef app, pid_t pid) {
+    BOOL manual = AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"),
+                                              kCFBooleanTrue) == kAXErrorSuccess;
+    if (!isCodex(pid)) return manual;
+    // Chromium's enhanced accessibility request is reference-counted.
+    // Request it at most once per running instance, never on every tap.
+    static NSRunningApplication *requested;
+    NSRunningApplication *live = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if ([requested isEqual:live]) return YES;
+    if (AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"),
+                                     kCFBooleanTrue) == kAXErrorSuccess) {
+        requested = live;
+        return YES;
+    }
+    return manual;
+}
+
 static id axRange(NSRange range) {
     CFRange value = CFRangeMake((CFIndex)range.location, (CFIndex)range.length);
     return CFBridgingRelease(AXValueCreate(kAXValueCFRangeType, &value));
@@ -91,39 +140,63 @@ static id axRange(NSRange range) {
     return field;
 }
 
-+ (instancetype)focusedIn:(pid_t)pid systemElement:(id)systemElement {
-    if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) return nil;
-    if (pid <= 0 || pid == getpid()) return nil;
++ (instancetype)focusedIn:(pid_t)pid systemElement:(id)systemElement issue:(NSString **)issue {
+    *issue = @"Нет доступа к полю";
+    if (!AXIsProcessTrusted() || pid <= 0 || pid == getpid()) return nil;
+    if (IsSecureEventInputEnabled()) { *issue = @"Защищённый ввод"; return nil; }
     RSField *field = [self new];
     field->_pid = pid;
     field->_app = AXUIElementCreateApplication(pid);
     if (!field->_app) return nil;
     AXUIElementSetMessagingTimeout(field->_app, 0.18);
-    if (systemElement && rs_focus_pid(systemElement) == pid) {
-        AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)systemElement, 0.18);
-        field->_systemFocus = hasTextRange(systemElement);
-    }
     field->_panel = pid != NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-    id focused = field->_systemFocus ? systemElement : attribute(field->_app, kAXFocusedUIElementAttribute);
-    if (!field->_systemFocus && !field->_panel && !hasTextRange(focused) && AXUIElementSetAttributeValue(
-        field->_app, CFSTR("AXManualAccessibility"), kCFBooleanTrue) == kAXErrorSuccess) {
-        // Electron may defer creating the accessibility tree until requested.
-        for (int attempt = 0; attempt < 6; ++attempt) {
+    id focused = nil;
+    uint64_t initial = inputCount();
+    for (int attempt = 0; attempt < 14; ++attempt) {
+        if (attempt) {
             usleep(20000);
-            if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid ||
-                IsSecureEventInputEnabled()) return nil;
-            focused = attribute(field->_app, kAXFocusedUIElementAttribute);
-            if (hasTextRange(focused)) break;
+            if (IsSecureEventInputEnabled() || inputCount() != initial ||
+                NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
+                *issue = @"Ввод или фокус изменился";
+                return nil;
+            }
+            systemElement = rs_system_focus();
         }
+        pid_t owner = rs_focus_pid(systemElement);
+        if (owner && owner != pid && !isRenderer(owner, pid)) {
+            if (!field->_panel) { *issue = @"Фокус перешёл в другое приложение"; return nil; }
+            systemElement = nil;
+        }
+        if (systemElement) AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)systemElement, 0.18);
+        // Keep system focus authoritative for panels. For normal apps, the
+        // app's own focus can resolve a document or wrapper to its editor.
+        id appElement = field->_panel && usableRange(systemElement) ? nil :
+            attribute(field->_app, kAXFocusedUIElementAttribute);
+        if (protectedField(systemElement) || protectedField(appElement)) {
+            *issue = @"Защищённое поле";
+            return nil;
+        }
+        if (usableRange(appElement)) {
+            focused = appElement;
+            break;
+        }
+        if (usableRange(systemElement)) {
+            focused = systemElement;
+            field->_systemFocus = YES;
+            break;
+        }
+        *issue = @"Редактор не передал позицию курсора";
+        if (field->_panel) return nil;
+        if (!attempt && !requestEditor(field->_app, pid)) return nil;
     }
-    if (!field->_systemFocus && !hasTextRange(focused)) return nil;
-    if (rs_focus_pid(focused) != pid) return nil;
+    if (!focused) return nil;
+    pid_t owner = rs_focus_pid(focused);
+    if (owner != pid && !isRenderer(owner, pid)) return nil;
+    *issue = @"Поле недоступно для редактирования";
     AXUIElementRef element = (AXUIElementRef)CFBridgingRetain(focused);
     field->_element = element;
     AXUIElementSetMessagingTimeout(element, 0.18);
-    if ([attribute(element, kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole]
-        || [attribute(element, CFSTR("AXProtectedContent")) isEqual:@YES]
-        || [attribute(element, kAXEnabledAttribute) isEqual:@NO]
+    if ([attribute(element, kAXEnabledAttribute) isEqual:@NO]
         || [attribute(element, CFSTR("AXReadOnly")) isEqual:@YES]) return nil;
     id editable = attribute(element, CFSTR("AXEditable"));
     if ([editable isEqual:@NO]) return nil;
@@ -136,6 +209,8 @@ static id axRange(NSRange range) {
         bool textControl = role && [@[@"AXTextField", @"AXTextArea", @"AXComboBox"] containsObject:role];
         if (!textControl || (!writable(element, kAXValueAttribute) && !insideWebArea(element))) return nil;
     }
+    if (inputCount() != initial) { *issue = @"Ввод изменился"; return nil; }
+    *issue = nil;
     return field;
 }
 
@@ -153,8 +228,11 @@ static id axRange(NSRange range) {
         // No system-wide text range: require explicit keyboard focus on the
         // panel's own element. Never fall through to the underlying app.
         if (![attribute(_element, kAXFocusedAttribute) isEqual:@YES]) return false;
-    } else if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != _pid ||
-               (system && rs_focus_pid(system) != _pid)) return false;
+    } else {
+        pid_t owner = rs_focus_pid(system);
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != _pid ||
+            (owner && owner != _pid && !isRenderer(owner, _pid))) return false;
+    }
     id current = attribute(_app, kAXFocusedUIElementAttribute);
     return current && CFEqual((__bridge CFTypeRef)current, _element);
 }
@@ -207,7 +285,7 @@ static id axRange(NSRange range) {
         _preview.accessibilitySelectedTextRange = range;
         return true;
     }
-    if (!_canSelect) return false;
+    if (!_canSelect) { self.issue = @"Редактор не разрешил выделить слово"; return false; }
     AXError status = AXUIElementSetAttributeValue(_element, kAXSelectedTextRangeAttribute,
                                                  (__bridge CFTypeRef)axRange(range));
     if (status != kAXErrorSuccess) return false;
