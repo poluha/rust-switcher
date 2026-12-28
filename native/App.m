@@ -40,7 +40,7 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
 @property(strong) id localMonitor, globalMonitor;
 @property(strong) NSMenuItem *lastAction;
 @property BOOL paused, busy;
-- (void)correct:(BOOL)local;
+- (void)correct:(NSEvent *)globalEvent;
 @end
 
 @implementation AppDelegate
@@ -70,7 +70,7 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
     [self item:@"Завершить Rust Switcher" action:@selector(quit:)].keyEquivalent = @"q";
     self.localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:Watch handler:^NSEvent *(NSEvent *event) {
         [self.terminal reset];
-        if (tapped(event)) [self correct:YES];
+        if (tapped(event)) [self correct:nil];
         return event;
     }];
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
@@ -183,7 +183,7 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
             self.globalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:Watch handler:^(NSEvent *event) {
                 if (self.terminal && !self.busy)
                     [self.terminal observe:event inApp:NSWorkspace.sharedWorkspace.frontmostApplication];
-                if (tapped(event)) [self correct:NO];
+                if (tapped(event)) [self correct:event];
             }];
         }
     } else if (self.globalMonitor) {
@@ -204,15 +204,19 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
     self.action.action = self.paused ? @selector(togglePause:) : trusted ? @selector(close:) : @selector(access:);
 }
 
-- (void)correct:(BOOL)local {
+- (void)correct:(NSEvent *)globalEvent {
+    BOOL local = globalEvent == nil;
     if (self.paused || self.busy) return;
     if (local && (!self.window.isKeyWindow || self.window.firstResponder != self.sample)) return;
     self.busy = YES;
     @try {
         NSRunningApplication *front = local ? nil : NSWorkspace.sharedWorkspace.frontmostApplication;
+        id focus = local ? nil : rs_system_focus();
+        pid_t pid = local ? 0 : rs_input_pid(globalEvent, focus, front.processIdentifier);
+        if (pid != front.processIdentifier) [self.terminal reset];
         BOOL change = !local && [NSUserDefaults.standardUserDefaults boolForKey:SwitchAfter];
         NSString *state;
-        if (self.terminal && [RSTerminal supports:front.bundleIdentifier]) {
+        if (self.terminal && pid == front.processIdentifier && [RSTerminal supports:front.bundleIdentifier]) {
             int result = [self.terminal correct:front switchLayout:change];
             state = result == -2 ? @"Warp не подтвердил редактируемое выделение" :
                 result == -3 ? @"Выделите одну строку без управляющих символов" :
@@ -225,10 +229,12 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
                 result == 2 ? @"Замена отправлена, раскладка не переключена" :
                 result == 0 ? @"Сначала наберите слово в терминале" : @"Замена в терминале отменена";
         } else {
-            RSField *field = local ? [RSField preview:self.sample] : [RSField focused];
+            RSField *field = local ? [RSField preview:self.sample] : [RSField focusedIn:pid systemElement:focus];
             int result = field ? rust_correct((__bridge void *)field, change) : -1;
             state = result == 1 ? @"Текст исправлен" : result == 2 ? @"Исправлено, раскладка не переключена" :
                 result == 0 ? @"Нет слова для замены" : field.issue ?: (field ? @"Редактор отклонил замену" : @"Нет доступа к полю");
+            if (!local && [[NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier
+                    isEqual:@"com.apple.Spotlight"]) state = [@"Spotlight · " stringByAppendingString:state];
         }
         self.lastAction.title = [@"⌥  " stringByAppendingString:state];
         self.status.button.toolTip = self.lastAction.title;

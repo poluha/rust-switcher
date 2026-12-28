@@ -7,6 +7,38 @@ static id attribute(AXUIElementRef element, CFStringRef name) {
     return CFBridgingRelease(value);
 }
 
+// Floating panels can own the keyboard while the app underneath stays active.
+// Get only focus metadata here. Do not query the value of the control.
+id rs_system_focus(void) {
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    if (!system) return nil;
+    id focused = attribute(system, kAXFocusedUIElementAttribute);
+    if (!focused) focused = attribute(system, kAXFocusedApplicationAttribute);
+    CFRelease(system);
+    return focused;
+}
+
+pid_t rs_focus_pid(id element) {
+    AXUIElementRef node = (__bridge AXUIElementRef)element;
+    pid_t pid = 0;
+    if (node && CFGetTypeID(node) == AXUIElementGetTypeID() &&
+        AXUIElementGetPid(node, &pid) == kAXErrorSuccess && pid > 0) return pid;
+    return 0;
+}
+
+pid_t rs_input_pid(NSEvent *event, id element, pid_t front) {
+    pid_t owner = rs_focus_pid(element);
+    if (event.CGEvent) {
+        int64_t target = CGEventGetIntegerValueField(event.CGEvent, kCGEventTargetUnixProcessID);
+        // The global AX object can lag behind a freshly opened search panel.
+        // Only use a differing event target for Spotlight, never an arbitrary PID.
+        if (target > 0 && target <= INT_MAX && target != (owner ?: front) &&
+            [[NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target].bundleIdentifier
+                isEqual:@"com.apple.Spotlight"]) return (pid_t)target;
+    }
+    return owner ?: front;
+}
+
 static bool writable(AXUIElementRef element, CFStringRef name) {
     Boolean yes = false;
     return AXUIElementIsAttributeSettable(element, name, &yes) == kAXErrorSuccess && yes;
@@ -45,6 +77,7 @@ static id axRange(NSRange range) {
     AXUIElementRef _app;
     AXUIElementRef _element;
     pid_t _pid;
+    BOOL _systemFocus, _panel;
     NSTextView *_preview;
     bool _canSetText;
     bool _canSelect;
@@ -58,18 +91,21 @@ static id axRange(NSRange range) {
     return field;
 }
 
-+ (instancetype)focused {
++ (instancetype)focusedIn:(pid_t)pid systemElement:(id)systemElement {
     if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) return nil;
-    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-    pid_t pid = front.processIdentifier;
     if (pid <= 0 || pid == getpid()) return nil;
     RSField *field = [self new];
     field->_pid = pid;
     field->_app = AXUIElementCreateApplication(pid);
     if (!field->_app) return nil;
     AXUIElementSetMessagingTimeout(field->_app, 0.18);
-    id focused = attribute(field->_app, kAXFocusedUIElementAttribute);
-    if (!hasTextRange(focused) && AXUIElementSetAttributeValue(
+    if (systemElement && rs_focus_pid(systemElement) == pid) {
+        AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)systemElement, 0.18);
+        field->_systemFocus = hasTextRange(systemElement);
+    }
+    field->_panel = pid != NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    id focused = field->_systemFocus ? systemElement : attribute(field->_app, kAXFocusedUIElementAttribute);
+    if (!field->_systemFocus && !field->_panel && !hasTextRange(focused) && AXUIElementSetAttributeValue(
         field->_app, CFSTR("AXManualAccessibility"), kCFBooleanTrue) == kAXErrorSuccess) {
         // Electron may defer creating the accessibility tree until requested.
         for (int attempt = 0; attempt < 6; ++attempt) {
@@ -80,7 +116,8 @@ static id axRange(NSRange range) {
             if (hasTextRange(focused)) break;
         }
     }
-    if (!hasTextRange(focused)) return nil;
+    if (!field->_systemFocus && !hasTextRange(focused)) return nil;
+    if (rs_focus_pid(focused) != pid) return nil;
     AXUIElementRef element = (AXUIElementRef)CFBridgingRetain(focused);
     field->_element = element;
     AXUIElementSetMessagingTimeout(element, 0.18);
@@ -109,8 +146,15 @@ static id axRange(NSRange range) {
 
 - (bool)isCurrent {
     if (_preview) return _preview.isEditable;
-    if (IsSecureEventInputEnabled()
-        || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != _pid) return false;
+    if (IsSecureEventInputEnabled()) return false;
+    id system = rs_system_focus();
+    if (_systemFocus) return system && CFEqual((__bridge CFTypeRef)system, _element);
+    if (_panel) {
+        // No system-wide text range: require explicit keyboard focus on the
+        // panel's own element. Never fall through to the underlying app.
+        if (![attribute(_element, kAXFocusedAttribute) isEqual:@YES]) return false;
+    } else if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != _pid ||
+               (system && rs_focus_pid(system) != _pid)) return false;
     id current = attribute(_app, kAXFocusedUIElementAttribute);
     return current && CFEqual((__bridge CFTypeRef)current, _element);
 }

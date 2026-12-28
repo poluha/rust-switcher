@@ -8,6 +8,13 @@ static BOOL secure, selected, protectedField, secondWindow;
 static NSMutableString *line;
 static NSUInteger sent;
 static NSRunningApplication *testFront(void) { return front; }
+static pid_t panel;
+id rs_system_focus(void) { return panel ? @(panel) : nil; }
+pid_t rs_focus_pid(id element) { return [element intValue]; }
+pid_t rs_input_pid(NSEvent *event, id element, pid_t pid) {
+    (void)event;
+    return rs_focus_pid(element) ?: pid;
+}
 
 @interface FakeWorkspace : NSObject
 + (instancetype)sharedWorkspace;
@@ -222,6 +229,16 @@ int main(void) {
         press(t, @"h", kVK_ANSI_H, 0, 0);
         app.bundleIdentifier = @"com.apple.Terminal";
         assert(![t correct:front switchLayout:NO] && sent == 0);
+        // Spotlight over a terminal must neither append to nor replay its word.
+        press(t, @"h", kVK_ANSI_H, 0, 0);
+        panel = getpid() + 1;
+        press(t, @"h", kVK_ANSI_H, 0, 0);
+        panel = 0;
+        assert(![t correct:front switchLayout:NO] && sent == 0);
+        press(t, @"h", kVK_ANSI_H, 0, 0);
+        panel = getpid() + 1;
+        assert(![t correct:front switchLayout:NO] && sent == 0);
+        panel = 0;
         board = [NSPasteboard pasteboardWithUniqueName];
         [board clearContents];
         [board setString:@"unrelated" forType:NSPasteboardTypeString];

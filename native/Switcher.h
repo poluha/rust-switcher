@@ -8,9 +8,13 @@ extern int32_t rust_correct(void *field, bool switchLayout);
 // Bound to the focused control for a single operation, on the main thread.
 @interface RSField : NSObject
 @property(copy) NSString *issue;
-+ (instancetype)focused;
++ (instancetype)focusedIn:(pid_t)pid systemElement:(id)element;
 + (instancetype)preview:(NSTextView *)view;
 @end
+
+id rs_system_focus(void);
+pid_t rs_focus_pid(id element);
+pid_t rs_input_pid(NSEvent *event, id element, pid_t front);
 
 bool rs_selection(void *field, NSRange *range);
 bool rs_read(void *field, NSRange range, unichar *output);

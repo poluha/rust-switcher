@@ -20,6 +20,8 @@ static id metadata(AXUIElementRef node, CFStringRef key, BOOL *ok) {
 }
 
 NSArray *rs_terminal_focus(pid_t pid, BOOL checkSelection) {
+    pid_t owner = rs_focus_pid(rs_system_focus());
+    if (owner && owner != pid) return nil;
     BOOL ok = YES;
     id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
     if (!app) return nil;
@@ -118,6 +120,10 @@ static CGEventRef keyEvent(CGKeyCode code, BOOL down, unichar character, BOOL sh
     }
     if (event.type == NSEventTypeKeyDown && event.CGEvent &&
         CGEventGetIntegerValueField(event.CGEvent, kCGEventSourceUserData) == ReplayTag) return;
+    if (event.type == NSEventTypeKeyDown && rs_input_pid(event, nil, pid) != pid) {
+        [self reset];
+        return;
+    }
     // A quick second tap can be queued while Warp is finishing the paste.
     if (_pid && (_pid != pid || event.timestamp - _last >= IdleLimit ||
                  (!_warpSelection && event.timestamp < _last)))

@@ -8,6 +8,8 @@ mkdir -p target
 clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit native/Pasteboard.m tests/pasteboard.m -o target/test-pasteboard
 clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit -framework Carbon -framework ApplicationServices tests/web_editor.m native/Pasteboard.m -o target/test-web
 clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit -framework Carbon -framework ApplicationServices tests/terminal.m native/Pasteboard.m -o target/test-terminal
+clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit -framework Carbon -framework ApplicationServices tests/focus.m native/Pasteboard.m -o target/test-focus
+target/test-focus
 target/test-terminal
 target/test-pasteboard
 target/test-web
