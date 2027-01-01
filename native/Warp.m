@@ -128,7 +128,7 @@ static BOOL selectPrevious(pid_t pid, NSArray *context, NSString *phrase) {
         BOOL copied = pressItem(actions.firstObject);
         NSString *text = nil;
         for (int attempt = 0; attempt < 30; ++attempt) {
-            text = [clip takeWarpCopy];
+            text = [clip takeTextCopy];
             if (text) break;
             usleep(5000);
         }
@@ -140,7 +140,7 @@ static BOOL selectPrevious(pid_t pid, NSArray *context, NSString *phrase) {
         } else {
             if (text.length > 4096) return -3;
             [text getCharacters:buffer range:NSMakeRange(0, text.length)];
-            target = rust_warp_selection(buffer, text.length, rs_is_russian());
+            target = rust_convert_line(buffer, text.length, rs_is_russian());
             if (target <= 0) return target < 0 ? -3 : 0;
             replacement = [NSString stringWithCharacters:buffer length:text.length];
         }

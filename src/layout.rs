@@ -101,6 +101,29 @@ pub fn last_word(prefix: &str) -> Option<&str> {
     (!word.is_empty()).then_some(&end[stem.len() - word.len()..])
 }
 
+/// Keep everything before the final run of letters in a different alphabet.
+/// A separator between runs belongs to the prefix (e.g. "site.кг").
+pub fn correction_suffix(word: &str) -> &str {
+    &word[suffix_offset(word.char_indices())..]
+}
+
+// Use the same rule with UTF-8 byte positions and native UTF-16 indices.
+pub fn suffix_offset(chars: impl DoubleEndedIterator<Item = (usize, char)>) -> usize {
+    let mut letters = chars
+        .rev()
+        .filter_map(|(i, c)| Layout::from_letter(c).map(|layout| (i, layout)));
+    let Some((mut start, last)) = letters.next() else {
+        return 0;
+    };
+    for (i, layout) in letters {
+        if layout != last {
+            return start;
+        }
+        start = i;
+    }
+    0
+}
+
 /// Terminal input is limited to reversible letter keys. In particular, never
 /// replay a control character, whitespace, or an arbitrary keyboard shortcut.
 pub fn terminal_key(c: char) -> Option<char> {

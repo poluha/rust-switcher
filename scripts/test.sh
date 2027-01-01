@@ -9,6 +9,8 @@ clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit native/Pasteboard.m tes
 clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit -framework Carbon -framework ApplicationServices tests/web_editor.m native/Pasteboard.m -o target/test-web
 clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit -framework Carbon -framework ApplicationServices tests/terminal.m native/Pasteboard.m -o target/test-terminal
 clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit -framework Carbon -framework ApplicationServices tests/focus.m native/Pasteboard.m -o target/test-focus
+clang -fobjc-arc -Wall -Wextra -Werror -framework AppKit -framework Carbon -framework ApplicationServices tests/sheet.m native/Pasteboard.m -o target/test-sheet
+target/test-sheet
 target/test-focus
 target/test-terminal
 target/test-pasteboard

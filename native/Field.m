@@ -26,15 +26,17 @@ pid_t rs_focus_pid(id element) {
     return 0;
 }
 
-static BOOL isCodex(pid_t pid) {
-    return [[NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleIdentifier
-        isEqual:@"com.openai.codex"];
+static BOOL chromiumHost(NSString *bundle) {
+    return [bundle isEqual:@"com.openai.codex"] || [bundle isEqual:@"com.google.Chrome"];
 }
 
 static BOOL isRenderer(pid_t owner, pid_t host) {
-    if (owner <= 0 || owner == host || !isCodex(host)) return NO;
-    return [[NSRunningApplication runningApplicationWithProcessIdentifier:owner].bundleIdentifier
-        hasPrefix:@"com.openai.codex.helper."];
+    if (owner <= 0 || owner == host || host <= 0) return NO;
+    NSString *bundle = [NSRunningApplication runningApplicationWithProcessIdentifier:host].bundleIdentifier;
+    if (!chromiumHost(bundle)) return NO;
+    NSString *helper = [NSRunningApplication runningApplicationWithProcessIdentifier:owner].bundleIdentifier;
+    if ([bundle isEqual:@"com.google.Chrome"]) return [helper isEqual:@"com.google.Chrome.helper.renderer"];
+    return [helper hasPrefix:@"com.openai.codex.helper."];
 }
 
 pid_t rs_input_pid(NSEvent *event, id element, pid_t front) {
@@ -103,15 +105,17 @@ static uint64_t inputCount(void) {
 static BOOL requestEditor(AXUIElementRef app, pid_t pid) {
     BOOL manual = AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"),
                                               kCFBooleanTrue) == kAXErrorSuccess;
-    if (!isCodex(pid)) return manual;
+    NSRunningApplication *live = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    NSString *bundle = live.bundleIdentifier;
+    if (!chromiumHost(bundle)) return manual;
     // Chromium's enhanced accessibility request is reference-counted.
     // Request it at most once per running instance, never on every tap.
-    static NSRunningApplication *requested;
-    NSRunningApplication *live = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    if ([requested isEqual:live]) return YES;
+    static NSMutableDictionary<NSString *, NSRunningApplication *> *requested;
+    if (!requested) requested = [NSMutableDictionary dictionary];
+    if ([requested[bundle] isEqual:live]) return YES;
     if (AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"),
                                      kCFBooleanTrue) == kAXErrorSuccess) {
-        requested = live;
+        requested[bundle] = live;
         return YES;
     }
     return manual;
@@ -324,6 +328,8 @@ static id axRange(NSRange range) {
         if (down && up && [clip put:text] && [self stillSelected] && clip.unchanged) {
             CGEventSetFlags(down, kCGEventFlagMaskCommand);
             CGEventSetFlags(up, kCGEventFlagMaskCommand);
+            CGEventSetIntegerValueField(down, kCGEventSourceUserData, ReplayTag);
+            CGEventSetIntegerValueField(up, kCGEventSourceUserData, ReplayTag);
             CGEventPostToPid(_pid, down);
             CGEventPostToPid(_pid, up);
             // Wait for the renderer to consume the paste before restoring

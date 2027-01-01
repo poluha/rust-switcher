@@ -62,6 +62,7 @@ impl Editor for Field {
 }
 
 thread_local! {
+    static REPEAT: RefCell<editor::Repeat> = RefCell::default();
     static SHORTCUT: RefCell<Shortcut> = RefCell::default();
 }
 
@@ -70,7 +71,10 @@ extern "C" fn rust_event(kind: u8, code: u16, at: f64) -> bool {
     let event = match kind {
         1 => Event::OptionDown(code),
         2 => Event::OptionUp(code),
-        _ => Event::Cancel,
+        _ => {
+            REPEAT.with_borrow_mut(editor::Repeat::clear);
+            Event::Cancel
+        }
     };
     SHORTCUT.with_borrow_mut(|shortcut| shortcut.handle(event, at))
 }
@@ -82,7 +86,11 @@ unsafe extern "C" fn rust_correct(field: *mut c_void, switch_layout: bool) -> i3
     } else {
         Layout::English
     };
-    match editor::correct(&mut Field(field), active) {
+    // Do not hold a RefCell borrow across callbacks into AppKit.
+    let mut repeat = REPEAT.take();
+    let result = editor::correct_with_repeat(&mut Field(field), active, &mut repeat);
+    REPEAT.set(repeat);
+    match result {
         Outcome::Corrected(target) => {
             if switch_layout
                 && active != target
@@ -104,10 +112,26 @@ extern "C" fn rust_terminal_key(input: u16) -> u16 {
         .map_or(0, |key| key as u16)
 }
 
-/// Replace a single selected command in place. Warp's UI supplies UTF-16.
+// Both alphabets fit in the BMP. Surrogates act as neutral units. Do not
+// allocate a copy of the temporary terminal buffer.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_suffix_start(data: *const u16, len: usize) -> usize {
+    if data.is_null() || !(1..=4096).contains(&len) {
+        return 0;
+    }
+    let units = unsafe { std::slice::from_raw_parts(data, len) };
+    rust_switcher::layout::suffix_offset(
+        units
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &unit)| char::from_u32(u32::from(unit)).map(|c| (i, c))),
+    )
+}
+
+/// Convert one line of UTF-16 copied from a custom editor in place.
 /// Reject line separators and control characters before posting any paste.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rust_warp_selection(data: *mut u16, len: usize, russian: bool) -> i32 {
+unsafe extern "C" fn rust_convert_line(data: *mut u16, len: usize, russian: bool) -> i32 {
     if data.is_null() || !(1..=4096).contains(&len) {
         return -1;
     }
@@ -146,7 +170,23 @@ unsafe extern "C" fn rust_warp_selection(data: *mut u16, len: usize, russian: bo
 mod tests {
     use super::*;
     #[test]
-    fn warp_selection_only_converts_single_lines() {
+    fn suffix_offsets_use_utf16_units() {
+        for (word, start) in [
+            ("folkioюкг", 6),
+            ("привtn", 4),
+            ("🚀api.кг", 6),
+            ("k.,k.", 0),
+        ] {
+            let units: Vec<_> = word.encode_utf16().collect();
+            assert_eq!(
+                unsafe { rust_suffix_start(units.as_ptr(), units.len()) },
+                start
+            );
+        }
+    }
+
+    #[test]
+    fn copied_selection_only_converts_single_lines() {
         for (text, expected, target) in [
             ("Ghbdtn vbh", "Привет мир", 2),
             ("руддщ цщкдв", "hello world", 1),
@@ -158,7 +198,7 @@ mod tests {
         ] {
             let mut units: Vec<_> = text.encode_utf16().collect();
             assert_eq!(
-                unsafe { rust_warp_selection(units.as_mut_ptr(), units.len(), false) },
+                unsafe { rust_convert_line(units.as_mut_ptr(), units.len(), false) },
                 target
             );
             assert_eq!(String::from_utf16(&units).unwrap(), expected);

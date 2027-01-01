@@ -1,4 +1,4 @@
-use crate::layout::{Layout, convert, last_word};
+use crate::layout::{Layout, convert, correction_suffix, last_word};
 
 // AX offsets and NSString lengths count UTF-16 code units, even on Apple silicon.
 #[repr(C)]
@@ -15,18 +15,6 @@ impl Range {
             start,
             len: self.start - start,
         }
-    }
-
-    fn subrange(self, text: &str, part: &str) -> Option<Self> {
-        let pos = text.rfind(part)?;
-        // Don't change just the tail of a word that ran past our window.
-        if self.start != 0 && pos == 0 {
-            return None;
-        }
-        Some(Self {
-            start: self.start + text[..pos].encode_utf16().count(),
-            len: part.encode_utf16().count(),
-        })
     }
 
     fn after(self) -> Self {
@@ -52,7 +40,42 @@ pub enum Outcome {
     Unavailable,
 }
 
+// Retain only the changed span and a process-local fingerprint. Once the
+// alphabets match, the text alone no longer tells us where the suffix began.
+#[derive(Default)]
+pub struct Repeat {
+    hash: std::collections::hash_map::RandomState,
+    last: Option<SuffixEdit>,
+}
+
+struct SuffixEdit {
+    at: std::time::Instant,
+    fingerprint: u64,
+    bounds: std::ops::Range<usize>,
+    layout: Layout,
+}
+
+impl Repeat {
+    fn fingerprint(&self, caret: Range, text: &str) -> u64 {
+        use std::hash::BuildHasher;
+        self.hash.hash_one((caret.start, text))
+    }
+
+    pub fn clear(&mut self) {
+        self.last = None;
+    }
+}
+
 pub fn correct(field: &mut impl Editor, active: Layout) -> Outcome {
+    correct_with_repeat(field, active, &mut Repeat::default())
+}
+
+pub fn correct_with_repeat(
+    field: &mut impl Editor,
+    active: Layout,
+    repeat: &mut Repeat,
+) -> Outcome {
+    let previous = repeat.last.take();
     let Some(initial) = field.selection() else {
         return Outcome::Unavailable;
     };
@@ -81,18 +104,46 @@ pub fn correct(field: &mut impl Editor, active: Layout) -> Outcome {
     if text.encode_utf16().count() != context.len {
         return Outcome::Unavailable;
     }
+    let mut span = None;
+    let mut source = active;
     let (word, range) = if selected {
         (text.as_str(), initial)
     } else {
-        let Some(word) = last_word(&text) else {
-            return Outcome::Unchanged;
+        let bounds = if let Some(edit) = previous.filter(|edit| {
+            edit.at.elapsed().as_secs() < 12
+                && edit.fingerprint == repeat.fingerprint(initial, &text)
+        }) {
+            source = edit.layout;
+            span = Some(edit.bounds.clone());
+            edit.bounds
+        } else {
+            let Some(full) = last_word(&text) else {
+                return Outcome::Unchanged;
+            };
+            let Some(offset) = text.rfind(full) else {
+                return Outcome::Unavailable;
+            };
+            if context.start != 0 && offset == 0 {
+                return Outcome::Unavailable;
+            }
+            let suffix = correction_suffix(full);
+            let end = offset + full.len();
+            let bounds = end - suffix.len()..end;
+            if suffix.len() < full.len() {
+                span = Some(bounds.clone());
+            }
+            bounds
         };
-        let Some(range) = context.subrange(&text, word) else {
+        let Some(word) = text.get(bounds.clone()) else {
             return Outcome::Unavailable;
+        };
+        let range = Range {
+            start: context.start + text[..bounds.start].encode_utf16().count(),
+            len: word.encode_utf16().count(),
         };
         (word, range)
     };
-    let Some(change) = convert(word, active) else {
+    let Some(change) = convert(word, source) else {
         return Outcome::Unchanged;
     };
     // Each key maps to exactly one BMP character. Offsets must stay valid.
@@ -115,6 +166,17 @@ pub fn correct(field: &mut impl Editor, active: Layout) -> Outcome {
         field.select(initial);
     }
     if applied {
+        if let Some(bounds) = span {
+            let start = bounds.start;
+            let mut expected = text;
+            expected.replace_range(bounds, &change.text);
+            repeat.last = Some(SuffixEdit {
+                at: std::time::Instant::now(),
+                fingerprint: repeat.fingerprint(initial, &expected),
+                bounds: start..start + change.text.len(),
+                layout: change.target,
+            });
+        }
         Outcome::Corrected(change.target)
     } else {
         Outcome::Unavailable
@@ -191,6 +253,84 @@ mod tests {
         assert_eq!(field.selection(), Some(initial));
         assert_eq!(correct(&mut field, Russian), Corrected(English));
         assert_eq!(field.value(), "🚀 до Ghbdtn!  после");
+    }
+
+    #[test]
+    fn only_the_last_alphabet_run_is_replaced_and_repeated() {
+        for (before, after, target) in [
+            ("folkioюкг", "folkio.ru", English),
+            (
+                "🙂 https://api2.folkioюсщь!  ",
+                "🙂 https://api2.folkio.com!  ",
+                English,
+            ),
+            ("site.кг", "site.ru", English),
+            ("привtn", "привет", Russian),
+            ("тест-файлюtxt", "тест-файлюече", Russian),
+            ("abcю", "abc.", English),
+            ("abcЯabcюкг", "abcЯabc.ru", English),
+        ] {
+            let mut field = Field::new(before);
+            let mut repeat = Repeat::default();
+            let caret = field.selection();
+            for expected in [after, before, after] {
+                let direction = if expected == after {
+                    target
+                } else if target == English {
+                    Russian
+                } else {
+                    English
+                };
+                assert_eq!(
+                    correct_with_repeat(&mut field, Russian, &mut repeat),
+                    Corrected(direction)
+                );
+                assert_eq!(field.value(), expected);
+                assert_eq!(field.selection(), caret);
+            }
+        }
+    }
+
+    #[test]
+    fn suffix_repeat_requires_unchanged_context() {
+        let mut repeat = Repeat::default();
+        for expired in [true, false] {
+            let mut field = Field::new("folkioюкг");
+            assert_eq!(
+                correct_with_repeat(&mut field, Russian, &mut repeat),
+                Corrected(English)
+            );
+            if expired {
+                repeat.last.as_mut().unwrap().at -= std::time::Duration::from_secs(13);
+            } else {
+                field = Field::new("domain.ru");
+            }
+            let expected = convert(&field.value(), English).unwrap();
+            assert_eq!(
+                correct_with_repeat(&mut field, English, &mut repeat),
+                Corrected(Russian)
+            );
+            assert_eq!(field.value(), expected.text);
+        }
+    }
+
+    #[test]
+    fn explicit_mixed_selection_converts_the_whole_selection() {
+        let mut field = Field::new("folkioюкг");
+        field.select(Range { start: 0, len: 9 });
+        assert_eq!(correct(&mut field, Russian), Corrected(English));
+        assert_eq!(field.value(), "ащдлшщ.ru");
+    }
+
+    #[test]
+    fn russian_draft_with_english_last_word() {
+        let mut field = Field::new("тест щзутфш");
+        let initial = field.selection();
+        assert_eq!(correct(&mut field, Russian), Corrected(English));
+        assert_eq!(field.value(), "тест openai");
+        assert_eq!(field.selection(), initial);
+        assert_eq!(correct(&mut field, English), Corrected(Russian));
+        assert_eq!(field.value(), "тест щзутфш");
     }
 
     #[test]

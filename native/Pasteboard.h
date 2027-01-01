@@ -6,6 +6,7 @@
 + (instancetype)backup:(NSPasteboard *)board;
 - (BOOL)put:(NSString *)text;
 - (BOOL)unchanged;
-- (NSString *)takeWarpCopy;
+- (NSString *)takeTextCopy;
+- (BOOL)containsTable;
 - (void)restore;
 @end

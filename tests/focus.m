@@ -12,6 +12,7 @@ static NSRange range;
 static NSString *query;
 static id document, renderer;
 static pid_t hostPID, rendererPID;
+static pid_t chromePID, chromeRendererPID;
 static NSUInteger enhancedRequests, manualRequests, inputEvents, waits;
 static BOOL interruptRequest;
 
@@ -22,6 +23,19 @@ static BOOL interruptRequest;
 @implementation FakeApplication
 + (instancetype)runningApplicationWithProcessIdentifier:(pid_t)pid {
     static FakeApplication *codex;
+    static FakeApplication *chrome;
+    if (chromePID && pid == chromePID) {
+        if (!chrome) {
+            chrome = [self new];
+            chrome.bundleIdentifier = @"com.google.Chrome";
+        }
+        return chrome;
+    }
+    if (chromeRendererPID && pid == chromeRendererPID) {
+        FakeApplication *helper = [self new];
+        helper.bundleIdentifier = @"com.google.Chrome.helper.renderer";
+        return helper;
+    }
     if (pid == hostPID) {
         if (!codex) {
             codex = [self new];
@@ -192,6 +206,25 @@ int main(void) {
         protectedInput = YES;
         assert(![RSField focusedIn:hostPID systemElement:renderer issue:&issue]);
         assert(enhancedRequests == 1 && manualRequests == 2);
+        // Chrome may start with only the page in its AX tree. A later
+        // request from Codex must not re-enable enhanced mode twice.
+        protectedInput = NO;
+        chromePID = frontPID = getpid() + 20;
+        chromeRendererPID = chromePID + 1;
+        document = CFBridgingRelease(AXUIElementCreateApplication(chromePID));
+        renderer = CFBridgingRelease(AXUIElementCreateApplication(chromeRendererPID));
+        systemFocus = appFocus = document;
+        field = [RSField focusedIn:frontPID systemElement:systemFocus issue:&issue];
+        assert(field && !issue && [field isCurrent] && enhancedRequests == 2);
+        assert(rs_input_pid(nil, renderer, chromePID) == chromePID);
+        assert(rs_input_pid(nil, renderer, hostPID) == chromeRendererPID);
+        assert(!isRenderer(rendererPID, chromePID));
+        systemFocus = renderer;
+        assert([field isCurrent] && [field select:word]);
+        assert([[field readForEdit:word] isEqual:@"Ghbdtn"]);
+        assert([field replace:@"Привет"] && [query isEqual:@"one Привет"]);
+        assert(requestEditor(NULL, hostPID) && requestEditor(NULL, chromePID));
+        assert(enhancedRequests == 2);
         puts("System focus, floating search panel and embedded editor tests passed");
     }
 }

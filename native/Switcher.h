@@ -15,6 +15,7 @@ extern int32_t rust_correct(void *field, bool switchLayout);
 id rs_system_focus(void);
 pid_t rs_focus_pid(id element);
 pid_t rs_input_pid(NSEvent *event, id element, pid_t front);
+NSString *rs_sheet_correction(NSRunningApplication *front, id focus, BOOL change);
 
 bool rs_selection(void *field, NSRange *range);
 bool rs_read(void *field, NSRange range, unichar *output);
@@ -25,6 +26,7 @@ bool rs_switch_layout(bool russian);
 bool rs_test(void);
 void rs_run(void);
 
+extern NSUInteger rust_suffix_start(const unichar *data, NSUInteger length);
 extern uint16_t rust_terminal_key(uint16_t input);
 
 @interface RSTerminal : NSObject
@@ -35,7 +37,7 @@ extern uint16_t rust_terminal_key(uint16_t input);
 - (int)correct:(NSRunningApplication *)front switchLayout:(BOOL)change;
 @end
 
-extern int32_t rust_warp_selection(unichar *data, NSUInteger length, bool russian);
+extern int32_t rust_convert_line(unichar *data, NSUInteger length, bool russian);
 @interface RSWarpSelection : NSObject
 - (int)correctIn:(pid_t)pid context:(NSArray *)context switchLayout:(BOOL)change;
 @end

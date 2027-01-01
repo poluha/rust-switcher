@@ -115,7 +115,7 @@ static void receive(pid_t pid, CGEventRef event);
 #undef NSPasteboard
 #undef CGEventSourceCounterForEventType
 
-int32_t rust_warp_selection(unichar *data, NSUInteger length, bool russian) {
+int32_t rust_convert_line(unichar *data, NSUInteger length, bool russian) {
     assert(!russian);
     assert([[NSString stringWithCharacters:data length:length] isEqual:@"Ghbdtn vbh"]);
     [@"Привет мир" getCharacters:data range:NSMakeRange(0, length)];
@@ -125,8 +125,14 @@ int32_t rust_warp_selection(unichar *data, NSUInteger length, bool russian) {
 bool rs_switch_layout(bool russian) { (void)russian; abort(); }
 bool rs_is_russian(void) { return false; }
 
-// Rust tests cover the full mapping. This fixture needs just one word.
+NSUInteger rust_suffix_start(const unichar *data, NSUInteger length) {
+    return length == 4 && data[0] == 'h' && data[1] == 0x044e ? 1 : 0;
+}
+
 uint16_t rust_terminal_key(uint16_t input) {
+    NSString *extra = @"юкг.ru";
+    for (NSUInteger i = 0; i < extra.length; ++i)
+        if ([extra characterAtIndex:i] == input) return [extra characterAtIndex:(i + 3) % 6];
     NSString *keys = @"GhbdtnПривет";
     for (NSUInteger i = 0; i < keys.length; ++i)
         if ([keys characterAtIndex:i] == input) return [keys characterAtIndex:(i + 6) % 12];
@@ -194,6 +200,15 @@ int main(void) {
             assert([line isEqual:@"one Привет"]);
             assert([t correct:front switchLayout:NO] == 1 && sent == 48);
             assert([line isEqual:@"one Ghbdtn"]);
+            [t reset];
+            sent = 0;
+            line = [@"hюкг" mutableCopy];
+            press(t, @"h", kVK_ANSI_H, 0, 0);
+            press(t, @"ю", kVK_ANSI_Period, 0, 0);
+            press(t, @"к", kVK_ANSI_R, 0, 0);
+            press(t, @"г", kVK_ANSI_U, 0, 0);
+            assert([t correct:front switchLayout:NO] == 1 && sent == 12 && [line isEqual:@"h.ru"]);
+            assert([t correct:front switchLayout:NO] == 1 && sent == 24 && [line isEqual:@"hюкг"]);
         }
         sent = 0;
         for (NSNumber *code in @[@(kVK_Return), @(kVK_Tab), @(kVK_LeftArrow), @(kVK_Escape), @(kVK_Space)]) {

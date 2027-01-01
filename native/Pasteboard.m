@@ -35,10 +35,10 @@
     return _board.changeCount == _expected;
 }
 
-// Warp's Copy declares one plain-text item. Do not adopt a newer clipboard
+// Require one new item with a plain-text representation. Do not adopt a newer clipboard
 // write or use the previous contents if Copy didn't produce anything.
-- (NSString *)takeWarpCopy {
-    if (_written || _board.changeCount != _expected + 1) return nil;
+- (NSString *)takeTextCopy {
+    if (_board.changeCount != _expected + 1) return nil;
     NSArray<NSPasteboardItem *> *items = _board.pasteboardItems;
     if (items.count != 1 || ![items.firstObject.types containsObject:NSPasteboardTypeString] ||
         [items.firstObject.types containsObject:@"org.nspasteboard.ConcealedType"]) return nil;
@@ -47,6 +47,20 @@
     ++_expected;
     _written = YES;
     return text;
+}
+
+// A spreadsheet can put a whole cell or range on the clipboard, even when
+// its plain-text representation looks exactly like an in-cell selection.
+- (BOOL)containsTable {
+    if (!self.unchanged) return YES;
+    NSPasteboardItem *item = _board.pasteboardItems.firstObject;
+    if (![item.types containsObject:NSPasteboardTypeHTML]) return NO;
+    NSString *html = [item stringForType:NSPasteboardTypeHTML];
+    if (!html || html.length > 1024 * 1024) return YES;
+    for (NSString *marker in @[@"<table", @"<td", @"<tr", @"xslData;", @"xlData;"]) {
+        if ([html rangeOfString:marker options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    }
+    return NO;
 }
 
 - (BOOL)put:(NSString *)text {

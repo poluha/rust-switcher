@@ -10,6 +10,8 @@ static NSString *const TerminalTitle = @"Исправлять текст в те
 // Tap detection only needs event types. Any key, click, scroll, or
 // additional modifier cancels the tap. Caps Lock may remain on.
 static bool tapped(NSEvent *event) {
+    if (event.type == NSEventTypeKeyDown && event.CGEvent &&
+        CGEventGetIntegerValueField(event.CGEvent, kCGEventSourceUserData) == ReplayTag) return false;
     if (event.type == NSEventTypeFlagsChanged) {
         uint16_t key = event.keyCode;
         NSEventModifierFlags others = NSEventModifierFlagShift | NSEventModifierFlagControl |
@@ -215,8 +217,10 @@ static const NSEventMask Watch = NSEventMaskFlagsChanged | NSEventMaskKeyDown |
         pid_t pid = local ? 0 : rs_input_pid(globalEvent, focus, front.processIdentifier);
         if (pid != front.processIdentifier) [self.terminal reset];
         BOOL change = !local && [NSUserDefaults.standardUserDefaults boolForKey:SwitchAfter];
-        NSString *state;
-        if (self.terminal && pid == front.processIdentifier && [RSTerminal supports:front.bundleIdentifier]) {
+        NSString *state = local ? nil : rs_sheet_correction(front, focus, change);
+        if (state) {
+            state = [@"Таблица · " stringByAppendingString:state];
+        } else if (self.terminal && pid == front.processIdentifier && [RSTerminal supports:front.bundleIdentifier]) {
             int result = [self.terminal correct:front switchLayout:change];
             state = result == -2 ? @"Warp не подтвердил редактируемое выделение" :
                 result == -3 ? @"Выделите одну строку без управляющих символов" :
@@ -364,6 +368,13 @@ bool rs_test(void) {
         if (!view.undoManager.canUndo) return false;
         [view.undoManager undo];
         if (![view.string isEqualToString:@"☀️ Ghbdtn  "]) return false;
+        view.string = @"folkioюкг";
+        initial = NSMakeRange(view.string.length, 0);
+        view.selectedRange = initial;
+        for (NSString *expected in @[@"folkio.ru", @"folkioюкг", @"folkio.ru"]) {
+            if (rust_correct((__bridge void *)field, false) != 1 ||
+                ![view.string isEqual:expected] || !NSEqualRanges(initial, view.selectedRange)) return false;
+        }
         view.string = @"тест Руддщ цщкдв ещё";
         initial = NSMakeRange(5, 11);
         view.selectedRange = initial;

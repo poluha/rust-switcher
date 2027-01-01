@@ -213,6 +213,18 @@ static CGEventRef keyEvent(CGKeyCode code, BOOL down, unichar character, BOOL sh
         [self reset];
         return 0;
     }
+    // Restrict both Backspace and replay to the same suffix. Discard its
+    // prefix so repeated taps can only toggle the corrected characters.
+    unichar original[WordLimit];
+    for (NSUInteger i = 0; i < _count; ++i) original[i] = rust_terminal_key(_word[i].replacement);
+    NSUInteger start = rust_suffix_start(original, _count);
+    memset_s(original, sizeof original, 0, sizeof original);
+    if (start >= _count) { [self reset]; return -1; }
+    if (start) {
+        _count -= start;
+        memmove(_word, _word + start, _count * sizeof(Letter));
+        memset_s(_word + _count, start * sizeof(Letter), 0, start * sizeof(Letter));
+    }
     CGEventRef events[4 * WordLimit] = {0};
     NSUInteger n = 0;
     int result = -1;
